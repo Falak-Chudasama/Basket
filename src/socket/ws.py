@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
 
+from src.clients.quince_mcp import quince_mcp
 from src.core.configs import STT_HOST, STT_PORT, WS_PATH
 from src.jobs.refresh_session_job import clear_session
 from src.schemas.VoiceSchema import VoiceStartRequest, TextInputRequest
@@ -24,6 +25,7 @@ class VoiceSession:
         self.ws = websocket
         self.started = False
         self.application: str | None = "quince"
+        self.session_chat_id: str | None = None
         self.voice_config: VoiceStartRequest | None = None
         self.audio_buffer = bytearray()
         self.last_partial_text = ""
@@ -31,8 +33,80 @@ class VoiceSession:
         self.stt_session: LlamaRealtimeSession | None = None
         self.send_lock = asyncio.Lock()
 
+        # Non-blocking turn execution & mid-turn await_user coordination
+        self.active_turn_task: asyncio.Task[None] | None = None
+        self._await_user_stt_task: asyncio.Task[None] | None = None
+        self._active_turn_id: int = 0
+        self._await_user_future: asyncio.Future[str | None] | None = None
+        self._await_user_meta: dict[str, Any] | None = None
+        self._mcp_session_active: bool = False
+
     def _json_event(self, event: PipelineEvent) -> dict[str, Any]:
         return {"type": event.type, "data": event.data}
+
+    def is_awaiting_user(self) -> bool:
+        return self._await_user_future is not None and not self._await_user_future.done()
+
+    def resolve_await_user(self, answer: str | None) -> bool:
+        fut = self._await_user_future
+        if fut is not None and not fut.done():
+            fut.set_result(answer)
+            return True
+        return False
+
+    async def _await_user_response(self, payload: dict[str, Any]) -> str | None:
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[str | None] = loop.create_future()
+        self._await_user_future = future
+        self._await_user_meta = payload
+        try:
+            return await future
+        finally:
+            if self._await_user_future is future:
+                self._await_user_future = None
+                self._await_user_meta = None
+
+    async def _terminate_active_mcp_if_needed(self) -> None:
+        mcp_active = self._mcp_session_active or (
+            self.application == "quince" and getattr(quince_mcp, "session_active", False)
+        )
+        if not mcp_active:
+            return
+        self._mcp_session_active = False
+        try:
+            await asyncio.wait_for(quince_mcp.tool_call("terminate"), timeout=5.0)
+        except Exception:
+            logger.warning(
+                "Failed to invoke navigate('terminate') on Quince MCP during cleanup",
+                exc_info=True,
+            )
+
+    async def _cancel_active_turn(self) -> bool:
+        had_active = False
+
+        if self._await_user_future is not None and not self._await_user_future.done():
+            self._await_user_future.cancel()
+
+        stt_task = self._await_user_stt_task
+        if stt_task is not None and not stt_task.done():
+            had_active = True
+            stt_task.cancel()
+            try:
+                await stt_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._await_user_stt_task = None
+
+        task = self.active_turn_task
+        if task is not None and not task.done():
+            had_active = True
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self.active_turn_task = None
+        return had_active
 
     # I/O helpers
 
@@ -71,43 +145,82 @@ class VoiceSession:
         await session.connect()
         self.stt_session = session
 
-    async def _stop_stt(self, *, commit: bool) -> str:
-        session = self.stt_session
-        self.stt_session = None
-
+    async def _stop_stt_session(
+        self,
+        session: LlamaRealtimeSession | None,
+        *,
+        commit: bool,
+        has_audio: bool,
+        fallback_transcript: str = "",
+    ) -> str:
         if session is None:
-            return self.final_transcript.strip()
+            return fallback_transcript.strip()
 
         try:
-            if commit and self.audio_buffer:
+            if commit and has_audio:
                 await session.commit()
                 transcript = await session.wait_for_final()
-                self.final_transcript = transcript.strip()
-
-            return self.final_transcript.strip()
-
+                return transcript.strip()
+            return fallback_transcript.strip()
         finally:
             await session.close()
 
+    async def _stop_stt(self, *, commit: bool) -> str:
+        session = self.stt_session
+        self.stt_session = None
+        transcript = await self._stop_stt_session(
+            session,
+            commit=commit,
+            has_audio=bool(self.audio_buffer),
+            fallback_transcript=self.final_transcript,
+        )
+        if transcript:
+            self.final_transcript = transcript
+        return transcript
+
+    async def _dispatch_pipeline_event(
+        self,
+        event: PipelineEvent,
+        counters: dict[str, int],
+    ) -> None:
+        if event.type == "rtsi.session":
+            if isinstance(event.data, dict):
+                self._mcp_session_active = bool(event.data.get("active"))
+            return
+
+        if event.type == "tts.audio":
+            audio = event.data
+            if audio is None:
+                logger.warning("TTS audio event contained no data.")
+                return
+            try:
+                audio_bytes = bytes(audio)
+            except Exception:
+                logger.exception(
+                    "Could not normalize TTS audio event: type=%s",
+                    type(audio).__name__,
+                )
+                return
+            if not audio_bytes:
+                return
+
+            counters["tts_chunks"] += 1
+            counters["tts_bytes"] += len(audio_bytes)
+            async with self.send_lock:
+                await self.ws.send_bytes(audio_bytes)
+            return
+
+        await self.send_json(self._json_event(event))
+
     # Full pipeline
 
-    async def run_pipeline(self, final_transcript: str | None) -> None:
-        cfg = self.require_config()
-        started_at = time.perf_counter()
-
-        logger.info(
-            "WS PIPELINE: application=%r audio_bytes=%d final_stt=%s",
-            self.application,
-            len(self.audio_buffer),
-            "qwen3-asr-full-buffer" if final_transcript else "fallback-full-buffer",
-        )
-
-        async def audio_source():
-            if self.audio_buffer:
-                yield bytes(self.audio_buffer)
-
-        pipeline_config = VoicePipelineConfig(
-            application=self.application,
+    def _build_voice_pipeline_config(self, cfg: VoiceStartRequest) -> VoicePipelineConfig:
+        app = self.application or cfg.application or "quince"
+        return VoicePipelineConfig(
+            application=app,
+            chat_id=cfg.chat_id or self.session_chat_id,
+            retrieve_chat=cfg.retrieve_chat,
+            retrieve_notes=cfg.retrieve_notes,
             stt_prompt=cfg.prompt,
             system_prompt=cfg.llm.system_prompt,
             model=cfg.llm.model,
@@ -119,11 +232,59 @@ class VoiceSession:
             abstracted=cfg.llm.abstracted,
             voice=cfg.tts.voice,
             tts_temperature=cfg.tts.temperature,
+            rag_top_k=cfg.rag_top_k,
+            rag_metadata_filter=cfg.rag_metadata_filter,
+            rag_use_reranker=cfg.rag_use_reranker,
+            fast_path_greetings=(app == "quince"),
         )
 
-        event_count = 0
-        tts_chunks = 0
-        tts_bytes = 0
+    def _build_text_pipeline_config(self, req: TextInputRequest) -> VoicePipelineConfig:
+        app = self.application or req.application or "quince"
+        return VoicePipelineConfig(
+            application=app,
+            chat_id=req.chat_id or self.session_chat_id,
+            retrieve_chat=req.retrieve_chat,
+            retrieve_notes=req.retrieve_notes,
+            system_prompt=req.llm.system_prompt if req.llm else None,
+            model=req.llm.model if req.llm else None,
+            temperature=req.llm.temperature if req.llm else 0.7,
+            top_p=req.llm.top_p if req.llm else 1.0,
+            max_tokens=req.llm.max_tokens if req.llm else None,
+            stop=req.llm.stop if req.llm else None,
+            seed=req.llm.seed if req.llm else None,
+            abstracted=req.llm.abstracted if req.llm else True,
+            voice=req.tts.voice if req.tts else "jane",
+            tts_temperature=req.tts.temperature if req.tts else 0.5,
+            synthesize_speech=req.synthesize_speech,
+            rag_top_k=req.rag_top_k,
+            rag_metadata_filter=req.rag_metadata_filter,
+            rag_use_reranker=req.rag_use_reranker,
+        )
+
+    async def run_pipeline(
+        self,
+        final_transcript: str | None,
+        *,
+        cfg: VoiceStartRequest | None = None,
+        audio_bytes: bytes | None = None,
+    ) -> None:
+        cfg = cfg or self.require_config()
+        raw_audio = bytes(self.audio_buffer) if audio_bytes is None else audio_bytes
+        started_at = time.perf_counter()
+
+        logger.info(
+            "WS PIPELINE: application=%r audio_bytes=%d final_stt=%s",
+            self.application,
+            len(raw_audio),
+            "qwen3-asr-full-buffer" if final_transcript else "fallback-full-buffer",
+        )
+
+        async def audio_source():
+            if raw_audio:
+                yield raw_audio
+
+        pipeline_config = self._build_voice_pipeline_config(cfg)
+        counters = {"events": 0, "tts_chunks": 0, "tts_bytes": 0}
 
         try:
             async for event in voice_to_voice(
@@ -131,37 +292,10 @@ class VoiceSession:
                 config=pipeline_config,
                 messages=list(cfg.llm.messages),
                 final_transcript_hint=final_transcript,
+                await_user_handler=self._await_user_response,
             ):
-                event_count += 1
-
-                if event.type == "tts.audio":
-                    audio = event.data
-
-                    if audio is None:
-                        logger.warning("TTS audio event contained no data.")
-                        continue
-
-                    try:
-                        audio = bytes(audio)
-                    except Exception:
-                        logger.exception(
-                            "Could not normalize TTS audio event: type=%s",
-                            type(audio).__name__,
-                        )
-                        continue
-
-                    if not audio:
-                        continue
-
-                    tts_chunks += 1
-                    tts_bytes += len(audio)
-
-                    async with self.send_lock:
-                        await self.ws.send_bytes(audio)
-
-                    continue
-
-                await self.send_json(self._json_event(event))
+                counters["events"] += 1
+                await self._dispatch_pipeline_event(event, counters)
 
         except asyncio.CancelledError:
             logger.warning(
@@ -179,10 +313,120 @@ class VoiceSession:
         logger.info(
             "WS PIPELINE complete in %.3fs: events=%d tts_chunks=%d tts_bytes=%d",
             time.perf_counter() - started_at,
-            event_count,
-            tts_chunks,
-            tts_bytes,
+            counters["events"],
+            counters["tts_chunks"],
+            counters["tts_bytes"],
         )
+
+    async def _run_voice_turn(
+        self,
+        turn_id: int,
+        cfg: VoiceStartRequest,
+        audio_bytes: bytes,
+        stt_session: LlamaRealtimeSession | None,
+        final_transcript_hint: str,
+    ) -> None:
+        pipeline_started_at = time.perf_counter()
+        cancelled = False
+        try:
+            final_transcript = await self._stop_stt_session(
+                stt_session,
+                commit=True,
+                has_audio=bool(audio_bytes),
+                fallback_transcript=final_transcript_hint,
+            )
+
+            if final_transcript:
+                logger.info(
+                    "Qwen3-ASR FINAL STT transcript=%r",
+                    final_transcript,
+                )
+
+            await self.run_pipeline(
+                final_transcript or None,
+                cfg=cfg,
+                audio_bytes=audio_bytes,
+            )
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except Exception as exc:
+            await self.send_error("pipeline_failed", str(exc))
+        else:
+            logger.info(
+                "VOICE PIPELINE finished after %.3fs",
+                time.perf_counter() - pipeline_started_at,
+            )
+        finally:
+            if cancelled:
+                await self._terminate_active_mcp_if_needed()
+            if self._active_turn_id == turn_id:
+                self.active_turn_task = None
+                self._mcp_session_active = False
+
+    async def _complete_await_user_voice(
+        self,
+        stt_session: LlamaRealtimeSession | None,
+        audio_bytes: bytes,
+        final_transcript_hint: str,
+    ) -> None:
+        try:
+            transcript = await self._stop_stt_session(
+                stt_session,
+                commit=True,
+                has_audio=bool(audio_bytes),
+                fallback_transcript=final_transcript_hint,
+            )
+            if transcript:
+                await self.send_json({"type": "stt.final", "data": transcript})
+            self.resolve_await_user(transcript)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("STT failed while resolving await_user voice answer")
+            await self.send_error("stt_failed", str(exc))
+            self.resolve_await_user("")
+
+    async def _run_text_turn(self, turn_id: int, req: TextInputRequest) -> None:
+        pipeline_config = self._build_text_pipeline_config(req)
+        messages = list(req.llm.messages) if req.llm and req.llm.messages else []
+        pipeline_started_at = time.perf_counter()
+        cancelled = False
+
+        try:
+            await self.send_json({"type": "started", "mode": "text"})
+            await self.send_json({"type": "stt.final", "data": req.text})
+
+            counters = {"events": 0, "tts_chunks": 0, "tts_bytes": 0}
+
+            async for event in text_to_voice(
+                text=req.text,
+                config=pipeline_config,
+                messages=messages,
+                await_user_handler=self._await_user_response,
+            ):
+                counters["events"] += 1
+                await self._dispatch_pipeline_event(event, counters)
+
+            logger.info(
+                "TEXT PIPELINE finished after %.3fs: events=%d tts_chunks=%d tts_bytes=%d",
+                time.perf_counter() - pipeline_started_at,
+                counters["events"],
+                counters["tts_chunks"],
+                counters["tts_bytes"],
+            )
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except Exception as exc:
+            logger.exception("TEXT PIPELINE failed")
+            await self.send_error("pipeline_failed", str(exc))
+        finally:
+            if cancelled:
+                await self._terminate_active_mcp_if_needed()
+            if self._active_turn_id == turn_id:
+                self.active_turn_task = None
+                self._mcp_session_active = False
 
     # Control-message handlers
 
@@ -193,6 +437,15 @@ class VoiceSession:
                 "Voice stream is already started.",
             )
             return
+
+        # Barge-in: if a prior turn is running (and not waiting for await_user), cancel it
+        if (
+            self.active_turn_task is not None
+            and not self.active_turn_task.done()
+            and not self.is_awaiting_user()
+        ):
+            logger.info("Barge-in START: cancelling active turn before starting new recording")
+            await self._cancel_active_turn()
 
         try:
             request = VoiceStartRequest.model_validate(payload)
@@ -260,6 +513,24 @@ class VoiceSession:
 
         self.started = False
 
+        if self.is_awaiting_user():
+            if not self.audio_buffer:
+                logger.warning("STOP received for await_user with no audio")
+                await self._stop_stt(commit=False)
+                self._reset_turn_state()
+                self.resolve_await_user("")
+                return
+
+            audio_bytes = bytes(self.audio_buffer)
+            stt_session = self.stt_session
+            self.stt_session = None
+            final_hint = self.final_transcript.strip()
+            self._reset_turn_state()
+            self._await_user_stt_task = asyncio.create_task(
+                self._complete_await_user_voice(stt_session, audio_bytes, final_hint)
+            )
+            return
+
         if not self.audio_buffer:
             logger.warning("STOP received with no audio")
             await self._stop_stt(commit=False)
@@ -267,30 +538,18 @@ class VoiceSession:
             self._reset_turn_state()
             return
 
-        pipeline_started_at = time.perf_counter()
+        cfg = self.require_config()
+        audio_bytes = bytes(self.audio_buffer)
+        stt_session = self.stt_session
+        self.stt_session = None
+        final_hint = self.final_transcript.strip()
+        self._reset_turn_state()
 
-        try:
-            final_transcript = await self._stop_stt(commit=True)
-
-            if final_transcript:
-                logger.info(
-                    "Qwen3-ASR FINAL STT transcript=%r",
-                    final_transcript,
-                )
-
-            await self.run_pipeline(final_transcript or None)
-
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            await self.send_error("pipeline_failed", str(exc))
-        else:
-            logger.info(
-                "VOICE PIPELINE finished after %.3fs",
-                time.perf_counter() - pipeline_started_at,
-            )
-        finally:
-            self._reset_turn_state()
+        self._active_turn_id += 1
+        turn_id = self._active_turn_id
+        self.active_turn_task = asyncio.create_task(
+            self._run_voice_turn(turn_id, cfg, audio_bytes, stt_session, final_hint)
+        )
 
     async def handle_ping(self) -> None:
         await self.send_json({"type": "pong"})
@@ -308,6 +567,7 @@ class VoiceSession:
                 )
 
         await self._stop_stt(commit=False)
+        await self._cancel_active_turn()
         self._reset_turn_state()
         await self.send_json({"type": "cancelled"})
 
@@ -370,67 +630,35 @@ class VoiceSession:
         if self.application is None:
             self.application = req.application
 
-        pipeline_config = VoicePipelineConfig(
-            application=self.application,
-            system_prompt=req.llm.system_prompt if req.llm else None,
-            model=req.llm.model if req.llm else None,
-            temperature=req.llm.temperature if req.llm else 0.7,
-            top_p=req.llm.top_p if req.llm else 1.0,
-            max_tokens=req.llm.max_tokens if req.llm else None,
-            stop=req.llm.stop if req.llm else None,
-            seed=req.llm.seed if req.llm else None,
-            abstracted=req.llm.abstracted if req.llm else True,
-            voice=req.tts.voice if req.tts else "jane",
-            tts_temperature=req.tts.temperature if req.tts else 0.5,
-            synthesize_speech=req.synthesize_speech,
-        )
-
-        messages = list(req.llm.messages) if req.llm and req.llm.messages else []
-
-        pipeline_started_at = time.perf_counter()
-        try:
-            await self.send_json({"type": "started", "mode": "text"})
+        if self.is_awaiting_user():
             await self.send_json({"type": "stt.final", "data": req.text})
+            self.resolve_await_user(req.text)
+            return
 
-            event_count = 0
-            tts_chunks = 0
-            tts_bytes = 0
+        # Barge-in: cancel any in-flight turn before starting the new text turn
+        if self.active_turn_task is not None and not self.active_turn_task.done():
+            logger.info("Barge-in TEXT_INPUT: cancelling active turn")
+            await self._cancel_active_turn()
 
-            async for event in text_to_voice(
-                text=req.text,
-                config=pipeline_config,
-                messages=messages,
-            ):
-                event_count += 1
-                if event.type == "tts.audio":
-                    audio = event.data
-                    if audio:
-                        try:
-                            audio_bytes = bytes(audio)
-                            tts_chunks += 1
-                            tts_bytes += len(audio_bytes)
-                            async with self.send_lock:
-                                await self.ws.send_bytes(audio_bytes)
-                        except Exception:
-                            logger.exception("Failed to send TTS audio bytes")
-                    continue
+        self._active_turn_id += 1
+        turn_id = self._active_turn_id
+        self.active_turn_task = asyncio.create_task(self._run_text_turn(turn_id, req))
 
-                await self.send_json(self._json_event(event))
+    async def handle_await_user_answer(self, payload: dict[str, Any]) -> None:
+        raw_answer = payload.get("answer")
+        if raw_answer is None:
+            raw_answer = payload.get("text")
+        answer = str(raw_answer or "").strip()
 
-            logger.info(
-                "TEXT PIPELINE finished after %.3fs: events=%d tts_chunks=%d tts_bytes=%d",
-                time.perf_counter() - pipeline_started_at,
-                event_count,
-                tts_chunks,
-                tts_bytes,
+        if self.is_awaiting_user():
+            if answer:
+                await self.send_json({"type": "stt.final", "data": answer})
+            self.resolve_await_user(answer)
+        else:
+            await self.send_error(
+                "not_awaiting_user",
+                "No pending await_user prompt is active.",
             )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.exception("TEXT PIPELINE failed")
-            await self.send_error("pipeline_failed", str(exc))
-        finally:
-            self._reset_turn_state()
 
     async def handle_control_message(self, text: str) -> None:
         try:
@@ -458,6 +686,8 @@ class VoiceSession:
             await self.handle_stop()
         elif message_type in ("text", "text_input"):
             await self.handle_text_input(payload)
+        elif message_type in ("await_user_response", "user_answer"):
+            await self.handle_await_user_answer(payload)
         elif message_type == "ping":
             await self.handle_ping()
         elif message_type == "cancel":
@@ -489,6 +719,7 @@ class VoiceSession:
 
     async def cleanup(self) -> None:
         self.started = False
+        await self._cancel_active_turn()
         await self._stop_stt(commit=False)
         self._reset_turn_state()
 
@@ -500,8 +731,15 @@ async def stt_stream(websocket: WebSocket) -> None:
 
     logger.info("VOICE WS CONNECTED: client=%s", websocket.client)
 
-    await clear_session()
-    create_session(session.application)
+    try:
+        await clear_session()
+    except Exception as exc:
+        logger.warning("clear_session skipped during WS connect: %s", exc)
+
+    try:
+        session.session_chat_id = create_session(session.application)
+    except Exception as exc:
+        logger.warning("create_session skipped during WS connect: %s", exc)
 
     try:
         await session.send_ready()

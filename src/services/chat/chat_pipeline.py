@@ -2,12 +2,13 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import re
 import sys
 import time
 import wave
 import json
 from dataclasses import dataclass
-from typing import AsyncIterable, AsyncIterator, Any
+from typing import AsyncIterable, AsyncIterator, Any, Awaitable, Callable
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from starlette.datastructures import Headers, UploadFile
@@ -28,6 +29,7 @@ from src.core.configs import (
 from src.core.state import quince_chats
 from src.utils.utils import get_datetime
 from src.clients.quince_mcp import quince_mcp
+from src.schemas.QuinceMCPTool import extract_rtsi_metadata
 from src.services.context.tiered_context import tiered_context
 
 logger = logging.getLogger(__name__)
@@ -64,6 +66,10 @@ class VoicePipelineConfig:
     rag_top_k: int | None = None
     rag_metadata_filter: dict[str, Any] | None = None
     rag_use_reranker: bool = False
+    # RTSI & Agentic Guardrails (optional defaults preserve existing behavior)
+    await_user_timeout: float = 60.0
+    max_consecutive_errors: int = 3
+    fast_path_greetings: bool = False
 
 
 ChatPipelineConfig = VoicePipelineConfig
@@ -676,7 +682,11 @@ async def retrieve_context(
             )
 
     if config.application == "quince":
-        previous_response = quince_chats.get_immediate_previous_response()
+        try:
+            previous_response = quince_chats.get_immediate_previous_response()
+        except Exception as exc:
+            logger.warning("Could not fetch immediate previous response for quince: %s", exc)
+            previous_response = "<NO_PREVIOUS_RESPONSE>"
         system_parts.append("Your Exact Previous Response:\n" + previous_response)
     
     conversation: list[Message] = []
@@ -813,15 +823,16 @@ def _log_agent_complete(steps_taken: int, final_action: str):
 def _clean_tool_result_for_llm(tool_call_result: dict[str, Any]) -> str:
     """
     Extract only the essential execution result for the LLM tool history.
-    Omits massive 'children' lists (tool schemas) which are already delivered
-    to the LLM via the tool grammar / tools parameter.
+    Omits massive 'children' lists (tool schemas) and RTSI control-only fields
+    ('mode_prompt', 'speak', 'replaces', 'max_hops', 'await_user') which are
+    extracted and handled before calling this function.
     Preserves RTSI state, message, and page observation safely without breaking JSON.
     """
     if not isinstance(tool_call_result, dict):
         return str(tool_call_result)[:2000]
 
     clean: dict[str, Any] = {}
-    for key in ("success", "message", "error", "rtsi", "mode_prompt", "result", "terminate"):
+    for key in ("success", "message", "error", "rtsi", "result", "terminate", "recoverable"):
         if key in tool_call_result and tool_call_result[key] is not None:
             clean[key] = tool_call_result[key]
 
@@ -846,6 +857,96 @@ def _clean_tool_result_for_llm(tool_call_result: dict[str, Any]) -> str:
 
     # Always serialize to valid JSON without ever string-slicing the dumped output
     return json.dumps(clean, ensure_ascii=False)
+
+
+def _apply_replaces(
+    agent_messages: list[Message],
+    replaces_history: list[tuple[int, str]],
+    replaces_key: str,
+) -> None:
+    """Compact prior tool observations matching `replaces_key` so stale DOM snapshots do not stack."""
+    for idx, prev_key in replaces_history:
+        if prev_key != replaces_key or idx >= len(agent_messages):
+            continue
+        msg = agent_messages[idx]
+        raw = str(msg.content or "")
+        try:
+            data = json.loads(raw)
+        except Exception:
+            msg.content = "[superseded]"
+            continue
+
+        if not isinstance(data, dict):
+            msg.content = "[superseded]"
+            continue
+
+        changed = False
+        result_obj = data.get("result")
+        if isinstance(result_obj, dict):
+            for field in ("observation", replaces_key):
+                if field in result_obj and result_obj[field] != "[superseded]":
+                    result_obj[field] = "[superseded]"
+                    changed = True
+            if (
+                "text" in result_obj
+                and isinstance(result_obj["text"], str)
+                and len(result_obj["text"]) > 200
+            ):
+                result_obj["text"] = "[superseded]"
+                changed = True
+        if replaces_key in data and data[replaces_key] != "[superseded]":
+            data[replaces_key] = "[superseded]"
+            changed = True
+
+        if changed:
+            msg.content = json.dumps(data, ensure_ascii=False)
+
+
+async def _emit_spoken_cue(
+    text: str,
+    config: VoicePipelineConfig,
+    emit_event: Callable[[PipelineEvent], Awaitable[None]] | None,
+) -> None:
+    """Immediately emit an RTSI spoken cue and stream TTS audio when enabled."""
+    phrase = (text or "").strip()
+    if not phrase or emit_event is None:
+        return
+
+    await emit_event(PipelineEvent(type="rtsi.speak", data=phrase))
+    if getattr(config, "synthesize_speech", True):
+        await emit_event(PipelineEvent(type="tts.started", data=phrase))
+        try:
+            async for audio_chunk in text_to_speech(text=phrase, config=config):
+                await emit_event(PipelineEvent(type="tts.audio", data=audio_chunk))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("TTS failed for RTSI spoken cue %r", phrase)
+        await emit_event(PipelineEvent(type="tts.completed", data=phrase))
+
+
+_TRIVIAL_GREETINGS = frozenset({
+    "hi",
+    "hello",
+    "hey",
+    "hi there",
+    "hello there",
+    "hey there",
+    "good morning",
+    "good afternoon",
+    "good evening",
+    "thanks",
+    "thank you",
+    "thank you so much",
+    "bye",
+    "goodbye",
+})
+
+
+def _is_trivial_greeting(text: str) -> bool:
+    cleaned = re.sub(r"[^\w\s]", "", (text or "").lower()).strip()
+    cleaned = " ".join(cleaned.split())
+    return cleaned in _TRIVIAL_GREETINGS
 
 
 
@@ -975,6 +1076,9 @@ AGENT_TOOL_CALL_REMINDER = (
 async def agent_loop(
     messages: list[Message],
     config: VoicePipelineConfig,
+    *,
+    emit_event: Callable[[PipelineEvent], Awaitable[None]] | None = None,
+    await_user_handler: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
 ) -> list[Message]:
     # Extract user prompt for logging
     user_query = ""
@@ -990,6 +1094,8 @@ async def agent_loop(
 
     try:
         root_result = await quince_mcp.get_root()
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         logger.error("Failed to connect or retrieve root MCP tools: %s", exc)
         _log_agent_complete(0, f"Failed root MCP connect: {exc}")
@@ -1003,10 +1109,19 @@ async def agent_loop(
     tools = quince_mcp.get_openai_tools(root_result)
     active_mode_prompt: str | None = None
     step_count = 0
+    hop_limit = MCP_TOOL_CALL_LIMIT
+    max_hop_ceiling = 100
+    consecutive_errors = 0
+    max_consecutive_errors = max(1, int(getattr(config, "max_consecutive_errors", 3) or 3))
+    rtsi_active = False
+    terminated = False
+    replaces_history: list[tuple[int, str]] = []
+    last_non_rtsi_sig: tuple[str, str] | None = None
+    non_rtsi_repeat_count = 0
     last_tool_id = "none"
 
-    for step in range(MCP_TOOL_CALL_LIMIT):
-        step_count = step + 1
+    while step_count < hop_limit:
+        step_count += 1
         # Budget guard: ensure total prompt chars stay well below 16k context window
         pruned_history = _prune_agent_messages(agent_messages, max_total_chars=28000)
         reminder_content = active_mode_prompt or AGENT_TOOL_CALL_REMINDER
@@ -1024,6 +1139,8 @@ async def agent_loop(
                 max_tokens_override=AGENT_MAX_TOKENS,
                 repeat_penalty=AGENT_REPEAT_PENALTY,
             )
+        except asyncio.CancelledError:
+            raise
         except HTTPException as exc:
             detail = str(exc.detail or "").lower()
             if "exceed" in detail or "context" in detail or exc.status_code == 400:
@@ -1039,6 +1156,8 @@ async def agent_loop(
                         max_tokens_override=AGENT_RETRY_MAX_TOKENS,
                     )
                     agent_messages = compacted
+                except asyncio.CancelledError:
+                    raise
                 except Exception as retry_exc:
                     logger.error("Compaction retry also failed (%s). Concluding agent loop gracefully.", retry_exc)
                     break
@@ -1060,6 +1179,8 @@ async def agent_loop(
                     max_tokens_override=AGENT_RETRY_MAX_TOKENS,
                     repeat_penalty=AGENT_RETRY_REPEAT_PENALTY,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as retry_exc:
                 logger.error("Agent retry tool call failed: %s", retry_exc)
 
@@ -1091,7 +1212,7 @@ async def agent_loop(
         # Log the tool call explicitly to Basket console and logger
         _log_tool_call(
             step=step_count,
-            max_steps=MCP_TOOL_CALL_LIMIT,
+            max_steps=hop_limit,
             tool_id=tool_id,
             arguments=arguments,
         )
@@ -1119,62 +1240,230 @@ async def agent_loop(
                 tool_id,
                 arguments,
             )
+        except asyncio.CancelledError:
+            raise
         except Exception as tool_exc:
             logger.exception("Failed to execute tool %s: %s", tool_id, tool_exc)
             tool_call_result = {
                 "success": False,
                 "error": str(tool_exc),
                 "message": f"Tool execution failed: {tool_exc}",
+                "recoverable": True,
+                "terminate": False,
             }
         duration_ms = (time.perf_counter() - t_exec) * 1000
 
-        # Update active mode prompt if provided by RTSI/tool
-        mode_prompt = tool_call_result.get("mode_prompt")
-        if mode_prompt:
-            active_mode_prompt = mode_prompt
+        current_call_id = call_id
+        current_tool_id = tool_id
+        current_arguments = arguments
+        should_break_outer = False
+        await_user_rounds = 0
 
-        success = tool_call_result.get("success", False)
-        terminate = tool_call_result.get("terminate", False)
-        was_category_call = tool_call_result.get("was_category_call", False)
+        while True:
+            # Extract RTSI control metadata BEFORE sanitizing for the LLM
+            meta = extract_rtsi_metadata(tool_call_result)
+            if meta.is_rtsi and not rtsi_active:
+                rtsi_active = True
+                if emit_event is not None:
+                    await emit_event(PipelineEvent(type="rtsi.session", data={"active": True}))
 
-        # Update next available tools
-        if was_category_call:
-            tools = quince_mcp.get_openai_tools(tool_call_result)
-        elif terminate:
-            tools = []
+            if meta.mode_prompt:
+                active_mode_prompt = meta.mode_prompt
 
-        next_tool_names = [t["function"]["name"] for t in (tools or [])] if tools else []
+            if meta.max_hops is not None:
+                hop_limit = min(meta.max_hops, max_hop_ceiling)
 
-        # Log the tool result explicitly to Basket console and logger
-        _log_tool_result(
-            step=step_count,
-            max_steps=MCP_TOOL_CALL_LIMIT,
-            tool_id=tool_id,
-            success=success,
-            duration_ms=duration_ms,
-            result_dict=tool_call_result,
-            next_tools=next_tool_names,
-        )
+            if meta.speak:
+                await _emit_spoken_cue(meta.speak, config, emit_event)
 
-        # Store clean outcome WITHOUT giant children schemas
-        cleaned_content = _clean_tool_result_for_llm(tool_call_result)
-        agent_messages.append(
-            Message(
-                role="tool",
-                tool_call_id=call_id,
-                content=cleaned_content,
+            success = bool(tool_call_result.get("success", False))
+            terminate = bool(tool_call_result.get("terminate", False))
+            was_category_call = bool(tool_call_result.get("was_category_call", False))
+
+            if terminate or (meta.rtsi and meta.rtsi.get("state") == "ENDED"):
+                active_mode_prompt = None
+                if rtsi_active:
+                    rtsi_active = False
+                    if emit_event is not None:
+                        await emit_event(PipelineEvent(type="rtsi.session", data={"active": False}))
+            if terminate:
+                terminated = True
+
+            # Update next available tools
+            if was_category_call and meta.await_user is None:
+                tools = quince_mcp.get_openai_tools(tool_call_result)
+            elif terminate:
+                tools = []
+
+            next_tool_names = [t["function"]["name"] for t in (tools or [])] if tools else []
+
+            # Log the tool result explicitly to Basket console and logger
+            _log_tool_result(
+                step=step_count,
+                max_steps=hop_limit,
+                tool_id=current_tool_id,
+                success=success,
+                duration_ms=duration_ms,
+                result_dict=tool_call_result,
+                next_tools=next_tool_names,
             )
-        )
 
-        if not success:
-            logger.warning(
-                "Tool execution reported failure: %s",
-                tool_call_result.get("error"),
+            # Honor replacement semantics so stale observations do not accumulate
+            if meta.replaces:
+                _apply_replaces(agent_messages, replaces_history, meta.replaces)
+
+            # Store clean outcome WITHOUT giant children schemas or control-only fields
+            cleaned_content = _clean_tool_result_for_llm(tool_call_result)
+            tool_msg_idx = len(agent_messages)
+            agent_messages.append(
+                Message(
+                    role="tool",
+                    tool_call_id=current_call_id,
+                    content=cleaned_content,
+                )
             )
+            if meta.replaces:
+                replaces_history.append((tool_msg_idx, meta.replaces))
+
+            # Handle RTSI await_user (risk-gate confirmation / cross-question)
+            if meta.await_user is not None and not terminate:
+                await_user_rounds += 1
+                if await_user_rounds > 3:
+                    logger.warning("Exceeded maximum await_user re-prompt rounds; aborting wait safely.")
+                    should_break_outer = True
+                    break
+
+                if meta.await_user.question and meta.await_user.question != meta.speak:
+                    await _emit_spoken_cue(meta.await_user.question, config, emit_event)
+
+                if emit_event is not None:
+                    await emit_event(PipelineEvent(type="rtsi.await_user", data=meta.await_user.to_dict()))
+
+                user_answer: str | None = None
+                if await_user_handler is not None:
+                    timeout_s = meta.await_user.timeout_s or float(getattr(config, "await_user_timeout", 60.0) or 60.0)
+                    try:
+                        user_answer = await asyncio.wait_for(
+                            await_user_handler(meta.await_user.to_dict()),
+                            timeout=timeout_s,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except asyncio.TimeoutError:
+                        logger.warning("await_user timed out after %.1fs; using safe default.", timeout_s)
+                        user_answer = None
+
+                if user_answer is None or not str(user_answer).strip():
+                    safe_answer = "no" if meta.await_user.kind == "confirmation" else ""
+                else:
+                    safe_answer = str(user_answer).strip()
+
+                provide_args = {"answer": safe_answer}
+                provide_call_id = f"await_{step_count}_{await_user_rounds}"
+                provide_args_str = json.dumps(provide_args, ensure_ascii=False)
+                agent_messages.append(
+                    Message(
+                        role="assistant",
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": provide_call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": "root--browser--provide-answer",
+                                    "arguments": provide_args_str,
+                                },
+                            }
+                        ],
+                    )
+                )
+
+                t_exec = time.perf_counter()
+                try:
+                    tool_call_result = await quince_mcp.tool_call(
+                        "root--browser--provide-answer",
+                        provide_args,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as tool_exc:
+                    logger.exception("Failed to forward await_user answer: %s", tool_exc)
+                    tool_call_result = {
+                        "success": False,
+                        "error": str(tool_exc),
+                        "message": f"Failed to deliver user answer: {tool_exc}",
+                        "recoverable": True,
+                        "terminate": False,
+                    }
+                duration_ms = (time.perf_counter() - t_exec) * 1000
+                current_call_id = provide_call_id
+                current_tool_id = "root--browser--provide-answer"
+                current_arguments = provide_args
+                last_tool_id = current_tool_id
+                continue
+
+            # Non-await_user result handling: check termination, recoverable errors, repeat guard
+            if terminate:
+                should_break_outer = True
+                break
+
+            if not success:
+                recoverable = tool_call_result.get("recoverable")
+                if recoverable is False:
+                    logger.warning("Fatal tool execution failure: %s", tool_call_result.get("error"))
+                    should_break_outer = True
+                    break
+
+                consecutive_errors += 1
+                logger.warning(
+                    "Recoverable tool failure (%d/%d): %s",
+                    consecutive_errors,
+                    max_consecutive_errors,
+                    tool_call_result.get("error"),
+                )
+                if consecutive_errors >= max_consecutive_errors:
+                    logger.warning(
+                        "Reached consecutive recoverable error cap (%d); exiting agent loop.",
+                        max_consecutive_errors,
+                    )
+                    should_break_outer = True
+                break
+
+            consecutive_errors = 0
+
+            # Lightweight repeat-call guard outside RTSI
+            if not meta.is_rtsi and not rtsi_active and current_tool_id not in ("terminate", "reset", "root--chat"):
+                sig = (
+                    current_tool_id,
+                    json.dumps(current_arguments, sort_keys=True, ensure_ascii=False),
+                )
+                if sig == last_non_rtsi_sig:
+                    non_rtsi_repeat_count += 1
+                    if non_rtsi_repeat_count == 1:
+                        agent_messages.append(
+                            Message(
+                                role="system",
+                                content=(
+                                    f"Repeat-call notice: `{current_tool_id}` was called twice in a row "
+                                    "with identical arguments. Try different arguments, pick another tool, "
+                                    "or call terminate."
+                                ),
+                            )
+                        )
+                    elif non_rtsi_repeat_count >= 2:
+                        logger.warning("Repeat-call guard triggered for %s; stopping loop.", current_tool_id)
+                        should_break_outer = True
+                else:
+                    last_non_rtsi_sig = sig
+                    non_rtsi_repeat_count = 0
+
             break
 
-        if terminate:
+        if should_break_outer:
             break
+
+    if rtsi_active and not terminated and emit_event is not None:
+        await emit_event(PipelineEvent(type="rtsi.session", data={"active": False}))
 
     _log_agent_complete(step_count, last_tool_id)
     agent_messages.pop(0)
@@ -1182,26 +1471,24 @@ async def agent_loop(
     return agent_messages
 
 
+_TURN_EVENT_DONE = object()
 
-async def text_to_voice(
+
+async def _run_conversational_turn(
     *,
-    text: str,
+    user_text: str,
     config: VoicePipelineConfig,
-    messages: list[Message] | None = None,
+    messages: list[Message] | None,
+    is_voice: bool,
+    await_user_handler: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
 ) -> AsyncIterator[PipelineEvent]:
-    pipeline_started_at = time.perf_counter()
-    text = text.strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="Text cannot be empty.")
-
-    yield PipelineEvent(type="pipeline.started", data={"mode": "text_to_voice"})
-
+    """Shared turn execution for text_to_voice and voice_to_voice with live RTSI event streaming."""
     final_response = ""
     try:
         # --------------------------------------------------------
         # BUILD CONVERSATION & RETRIEVE CONTEXT
         # --------------------------------------------------------
-        conversation = await retrieve_context(text=text, config=config, messages=messages)
+        conversation = await retrieve_context(text=user_text, config=config, messages=messages)
 
         conversation.append(Message(role="system", content=(
             "Never invent facts. If you're not certain, or the answer needs live/current "
@@ -1210,14 +1497,56 @@ async def text_to_voice(
         )))
 
         # --------------------------------------------------------
-        # AGENTIC LOOP (MCP Tools & RTSI Browser)
+        # AGENTIC LOOP (Quince MCP & RTSI only; bypassed for other Fruits & trivial greetings)
         # --------------------------------------------------------
-        pre_agent_conversation = conversation
-        agent_conversation = await agent_loop(messages=conversation, config=config)
-        speaking_conversation = summarize_agent_actions(
-            agent_conversation,
-            original_messages=pre_agent_conversation,
+        skip_agent = (config.application != "quince") or (
+            is_voice
+            and config.application == "quince"
+            and bool(getattr(config, "fast_path_greetings", False))
+            and _is_trivial_greeting(user_text)
         )
+
+        if skip_agent:
+            speaking_conversation = list(conversation)
+        else:
+            pre_agent_conversation = conversation
+            event_queue: asyncio.Queue[Any] = asyncio.Queue()
+
+            async def _emit(event: PipelineEvent) -> None:
+                await event_queue.put(event)
+                await asyncio.sleep(0)
+
+            async def _run_agent() -> list[Message]:
+                try:
+                    return await agent_loop(
+                        messages=conversation,
+                        config=config,
+                        emit_event=_emit,
+                        await_user_handler=await_user_handler,
+                    )
+                finally:
+                    await event_queue.put(_TURN_EVENT_DONE)
+
+            agent_task = asyncio.create_task(_run_agent())
+            try:
+                while True:
+                    item = await event_queue.get()
+                    if item is _TURN_EVENT_DONE:
+                        break
+                    yield item
+                agent_conversation = await agent_task
+            finally:
+                if not agent_task.done():
+                    agent_task.cancel()
+                    try:
+                        await agent_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+
+            speaking_conversation = summarize_agent_actions(
+                agent_conversation,
+                original_messages=pre_agent_conversation,
+            )
 
         # Budget guard: ensure speaking conversation stays safely within context limit
         speaking_conversation = _prune_agent_messages(speaking_conversation, max_total_chars=30000)
@@ -1238,8 +1567,11 @@ async def text_to_voice(
             final_response = "".join(full_tokens).strip()
             yield PipelineEvent(type="llm.final", data=final_response)
 
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
-        logger.exception("text_to_voice turn encountered an error; falling back to spoken response: %s", exc)
+        mode_name = "voice_to_voice" if is_voice else "text_to_voice"
+        logger.exception("%s turn encountered an error; falling back to spoken response: %s", mode_name, exc)
         exc_str = str(exc).lower()
         if "exceed" in exc_str or "context" in exc_str or "16128" in exc_str:
             fallback_text = (
@@ -1250,6 +1582,11 @@ async def text_to_voice(
             fallback_text = (
                 "The browser extension is not connected, so I cannot control the browser. "
                 "Please verify the extension is active in Chrome and connected."
+            )
+        elif is_voice:
+            fallback_text = (
+                "I encountered an issue while completing that request, but I am still listening. "
+                "Please try again or tell me how you would like to proceed."
             )
         else:
             fallback_text = (
@@ -1265,8 +1602,10 @@ async def text_to_voice(
             try:
                 async for audio_chunk in text_to_speech(text=fallback_text, config=config):
                     yield PipelineEvent(type="tts.audio", data=audio_chunk)
+            except asyncio.CancelledError:
+                raise
             except Exception:
-                logger.exception("Fallback text_to_speech failed")
+                logger.exception("Fallback text_to_speech failed in %s", mode_name)
 
     if final_response:
         try:
@@ -1274,13 +1613,37 @@ async def text_to_voice(
                 tiered_context.append_chat_turn(
                     application=config.application,
                     chat_id=config.chat_id,
-                    user_text=text,
+                    user_text=user_text,
                     assistant_text=final_response,
                 )
             else:
                 append_chat_to_memory(application=config.application, content=final_response, source="assistant")
         except Exception:
             logger.exception("Failed to append final response to memory")
+
+
+async def text_to_voice(
+    *,
+    text: str,
+    config: VoicePipelineConfig,
+    messages: list[Message] | None = None,
+    await_user_handler: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
+) -> AsyncIterator[PipelineEvent]:
+    pipeline_started_at = time.perf_counter()
+    text = text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Text cannot be empty.")
+
+    yield PipelineEvent(type="pipeline.started", data={"mode": "text_to_voice"})
+
+    async for event in _run_conversational_turn(
+        user_text=text,
+        config=config,
+        messages=messages,
+        is_voice=False,
+        await_user_handler=await_user_handler,
+    ):
+        yield event
 
     # --------------------------------------------------------
     # COMPLETE
@@ -1301,12 +1664,18 @@ async def chat_pipeline(
     messages: list[Message] | None = None,
     final_transcript_hint: str | None = None,
     tail_audio_hint: bytes | None = None,
+    await_user_handler: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
 ) -> AsyncIterator[PipelineEvent]:
     if config is None:
         config = VoicePipelineConfig()
 
     if text is not None and text.strip():
-        async for event in text_to_voice(text=text, config=config, messages=messages):
+        async for event in text_to_voice(
+            text=text,
+            config=config,
+            messages=messages,
+            await_user_handler=await_user_handler,
+        ):
             yield event
     elif audio_stream is not None:
         async for event in voice_to_voice(
@@ -1315,6 +1684,7 @@ async def chat_pipeline(
             messages=messages,
             final_transcript_hint=final_transcript_hint,
             tail_audio_hint=tail_audio_hint,
+            await_user_handler=await_user_handler,
         ):
             yield event
     else:
@@ -1332,6 +1702,7 @@ async def voice_to_voice(
     messages: list[Message] | None = None,
     final_transcript_hint: str | None = None,
     tail_audio_hint: bytes | None = None,
+    await_user_handler: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
 ) -> AsyncIterator[PipelineEvent]:
     pipeline_started_at = time.perf_counter()
     yield PipelineEvent(type="pipeline.started", data={"mode": "voice_to_voice"})
@@ -1371,76 +1742,14 @@ async def voice_to_voice(
     # BUILD CONVERSATION & AGENTIC TURN
     # --------------------------------------------------------
 
-    final_response = ""
-    try:
-        conversation = await retrieve_context(text=transcript, config=config, messages=messages)
-
-        conversation.append(Message(role="system", content=(
-            "Never invent facts. If you're not certain, or the answer needs live/current "
-            "data, say you don't know or call a tool — never guess or make up numbers, "
-            "names, or details. 'I don't know' is always correct; a confident guess is not."
-        )))
-
-        pre_agent_conversation = conversation
-        agent_conversation = await agent_loop(messages=conversation, config=config)
-        speaking_conversation = summarize_agent_actions(
-            agent_conversation,
-            original_messages=pre_agent_conversation,
-        )
-
-        speaking_conversation = _prune_agent_messages(speaking_conversation, max_total_chars=30000)
-
-        # --------------------------------------------------------
-        # LLM -> TTS
-        # --------------------------------------------------------
-
-        async for event in llm_to_speech(messages=speaking_conversation, config=config):
-            if event.type == "llm.final":
-                final_response = str(event.data)
-            yield event
-
-    except Exception as exc:
-        logger.exception("voice_to_voice turn encountered an error; falling back to spoken response: %s", exc)
-        exc_str = str(exc).lower()
-        if "exceed" in exc_str or "context" in exc_str or "16128" in exc_str:
-            fallback_text = (
-                "The browser page generated more content than my memory window allows. "
-                "I have paused the action here. What would you like me to do next?"
-            )
-        elif "extension" in exc_str or "bridge" in exc_str or "not connected" in exc_str:
-            fallback_text = (
-                "The browser extension is not connected, so I cannot control the browser. "
-                "Please verify the extension is active in Chrome and connected."
-            )
-        else:
-            fallback_text = (
-                "I encountered an issue while completing that request, but I am still listening. "
-                "Please try again or tell me how you would like to proceed."
-            )
-
-        final_response = fallback_text
-        yield PipelineEvent(type="llm.token", data=fallback_text)
-        yield PipelineEvent(type="llm.final", data=fallback_text)
-
-        try:
-            async for audio_chunk in text_to_speech(text=fallback_text, config=config):
-                yield PipelineEvent(type="tts.audio", data=audio_chunk)
-        except Exception:
-            logger.exception("Fallback text_to_speech failed in voice_to_voice")
-
-    if final_response:
-        try:
-            if config.chat_id:
-                tiered_context.append_chat_turn(
-                    application=config.application,
-                    chat_id=config.chat_id,
-                    user_text=text,
-                    assistant_text=final_response,
-                )
-            else:
-                append_chat_to_memory(application=config.application, content=final_response, source="assistant")
-        except Exception:
-            logger.exception("Failed to append final response to memory")
+    async for event in _run_conversational_turn(
+        user_text=transcript,
+        config=config,
+        messages=messages,
+        is_voice=True,
+        await_user_handler=await_user_handler,
+    ):
+        yield event
 
     # --------------------------------------------------------
     # COMPLETE
