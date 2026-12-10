@@ -163,6 +163,21 @@ class QuinceMCPClient:
     async def get_root(self):
         return await self.tool_call(tool_id="root")
 
+    async def get_bridge_status(self) -> dict[str, Any]:
+        try:
+            res = await self.tool_call("root--browser--bridge-status", timeout=3.0)
+            result = res.get("result") if isinstance(res, dict) else None
+            if isinstance(result, dict):
+                return {
+                    "connected": bool(result.get("connected", False)),
+                    "state": str(result.get("state", "unknown")),
+                }
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Bridge status check failed: %s", exc)
+        return {"connected": False, "state": "unreachable"}
+
     def get_openai_tools(self, result):
         tools = [
             self._to_openai_tool(tool)

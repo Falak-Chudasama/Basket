@@ -48,6 +48,8 @@ async def chat_text_endpoint(request: TextInputRequest) -> Any:
         rag_top_k=request.rag_top_k,
         rag_metadata_filter=request.rag_metadata_filter,
         rag_use_reranker=request.rag_use_reranker,
+        mode=request.mode,
+        cloud=request.cloud,
     )
 
     messages = list(request.llm.messages) if request.llm and request.llm.messages else []
@@ -69,6 +71,8 @@ async def chat_text_endpoint(request: TextInputRequest) -> Any:
                 yield f"data: {json.dumps({'type': event.type, 'data': event.data, 'chat_id': active_chat_id})}\n\n"
         except Exception as exc:
             logger.exception("Error in /chat stream")
-            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+            detail = getattr(exc, "detail", None)
+            msg = str(detail or str(exc) or type(exc).__name__).strip()
+            yield f"data: {json.dumps({'type': 'error', 'data': {'code': 'chat_failed', 'message': msg}, 'message': msg})}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")

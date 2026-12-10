@@ -15,6 +15,10 @@ from starlette.datastructures import Headers, UploadFile
 
 from src.clients.llama_stt import _transcribe
 from src.clients.llama_llm import _chat_completion_streaming, _chat_completion_non_streaming
+from src.clients.gemini_llm import (
+    gemini_chat_completion_non_streaming,
+    gemini_chat_completion_streaming,
+)
 from src.clients.pocket_tts import stream_tts_pcm
 from src.schemas.ChatSchema import ChatRequest, Message
 from src.services.session.session import append_chat_to_memory, _get_db_chats
@@ -67,9 +71,15 @@ class VoicePipelineConfig:
     rag_metadata_filter: dict[str, Any] | None = None
     rag_use_reranker: bool = False
     # RTSI & Agentic Guardrails (optional defaults preserve existing behavior)
-    await_user_timeout: float = 60.0
+    await_user_timeout: float = 120.0
     max_consecutive_errors: int = 3
     fast_path_greetings: bool = False
+    mode: str = "auto"
+    cloud: bool = False
+
+
+class RtsiExtensionNotConnectedError(RuntimeError):
+    """Raised when RTSI is required but the Chrome extension bridge is disconnected."""
 
 
 ChatPipelineConfig = VoicePipelineConfig
@@ -356,10 +366,12 @@ async def get_llm_response(
     abstract_tool_use: bool = False,
     max_tokens_override: int | None = None,
     repeat_penalty: float | None = None,
+    extra_images: list[dict[str, str]] | None = None,
 ):
     started_at = time.perf_counter()
     logger.info("LLM START model=%r messages=%d (non-streaming)" , config.model, len(messages))
 
+    use_cloud = bool(getattr(config, "cloud", False))
     request = ChatRequest(
         model=config.model,
         messages=messages,
@@ -374,11 +386,17 @@ async def get_llm_response(
         abstracted=abstract,
         abstract_tool_use=abstract_tool_use,
         tools=tools,
-        tool_choice="required" if tools else "none"
+        tool_choice="required" if tools else "none",
+        cloud=use_cloud,
+        extra_images=extra_images or [],
     )
 
     try:
-        response = await _chat_completion_non_streaming(request)
+        response = (
+            await gemini_chat_completion_non_streaming(request)
+            if use_cloud
+            else await _chat_completion_non_streaming(request)
+        )
     except Exception:
         logger.exception("LLM REQUEST FAILED after %.3fs (non-streaming)", time.perf_counter() - started_at)
         raise
@@ -387,10 +405,80 @@ async def get_llm_response(
 
     return response
 
+class _StreamingThinkFilter:
+    """Incrementally strips <think>...</think> or <thinking>...</thinking> blocks without buffering normal tokens."""
+
+    _OPEN_TAGS = ("<think>", "<thinking>")
+    _CLOSE_TAGS = ("</think>", "</thinking>")
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._pending = ""
+
+    def feed(self, token: str) -> str:
+        if not token:
+            return ""
+        buf = self._pending + token
+        self._pending = ""
+        out: list[str] = []
+
+        while buf:
+            if self._in_think:
+                close_idx = -1
+                close_len = 0
+                for tag in self._CLOSE_TAGS:
+                    idx = buf.find(tag)
+                    if idx != -1 and (close_idx == -1 or idx < close_idx):
+                        close_idx = idx
+                        close_len = len(tag)
+                if close_idx != -1:
+                    buf = buf[close_idx + close_len:]
+                    self._in_think = False
+                    continue
+                # Hold trailing '<...' prefix that might start a closing tag
+                lt = buf.rfind("<")
+                if lt != -1 and any(tag.startswith(buf[lt:]) for tag in self._CLOSE_TAGS):
+                    self._pending = buf[lt:]
+                break
+            else:
+                open_idx = -1
+                open_len = 0
+                for tag in self._OPEN_TAGS:
+                    idx = buf.find(tag)
+                    if idx != -1 and (open_idx == -1 or idx < open_idx):
+                        open_idx = idx
+                        open_len = len(tag)
+                if open_idx != -1:
+                    if open_idx > 0:
+                        out.append(buf[:open_idx])
+                    buf = buf[open_idx + open_len:]
+                    self._in_think = True
+                    continue
+                lt = buf.rfind("<")
+                if lt != -1 and any(tag.startswith(buf[lt:]) for tag in self._OPEN_TAGS):
+                    if lt > 0:
+                        out.append(buf[:lt])
+                    self._pending = buf[lt:]
+                    break
+                out.append(buf)
+                break
+
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self._in_think:
+            self._pending = ""
+            return ""
+        rem = self._pending
+        self._pending = ""
+        return rem
+
+
 async def get_llm_response_stream(*, messages: list[Message], config: VoicePipelineConfig) -> AsyncIterator[str]:
     started_at = time.perf_counter()
     logger.info("LLM START model=%r messages=%d", config.model, len(messages))
 
+    use_cloud = bool(getattr(config, "cloud", False))
     request = ChatRequest(
         model=config.model,
         messages=messages,
@@ -402,10 +490,15 @@ async def get_llm_response_stream(*, messages: list[Message], config: VoicePipel
         seed=config.seed,
         system_prompt=config.system_prompt,
         abstracted=config.abstracted,
+        cloud=use_cloud,
     )
 
     try:
-        response = await _chat_completion_streaming(request)
+        response = (
+            await gemini_chat_completion_streaming(request)
+            if use_cloud
+            else await _chat_completion_streaming(request)
+        )
     except Exception:
         logger.exception("LLM REQUEST FAILED after %.3fs", time.perf_counter() - started_at)
         raise
@@ -414,6 +507,7 @@ async def get_llm_response_stream(*, messages: list[Message], config: VoicePipel
         raise HTTPException(status_code=502, detail="LLM streaming client returned an unexpected response.")
 
     token_count = 0
+    think_filter = _StreamingThinkFilter()
     try:
         async for token in response.body_iterator:
             if token is None:
@@ -425,12 +519,28 @@ async def get_llm_response_stream(*, messages: list[Message], config: VoicePipel
             if not token:
                 continue
 
+            visible = think_filter.feed(token) if config.abstracted else token
+            if not visible:
+                continue
+
             token_count += 1
-            yield token
+            yield visible
+
+        tail = think_filter.flush() if config.abstracted else ""
+        if tail:
+            token_count += 1
+            yield tail
 
     except Exception:
         logger.exception("LLM STREAM FAILED after %.3fs", time.perf_counter() - started_at)
         raise
+    finally:
+        aclose = getattr(response.body_iterator, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
 
     logger.info("LLM COMPLETE in %.3fs tokens=%d", time.perf_counter() - started_at, token_count)
 
@@ -468,14 +578,16 @@ async def text_to_speech(*, text: str, config: VoicePipelineConfig) -> AsyncIter
 # ============================================================
 
 _PHRASE_STREAM_DONE = object()
+_PRODUCER_STREAM_DONE = object()
+_TTS_CONSUMER_DONE = object()
 
 
 async def llm_to_speech(*, messages: list[Message], config: VoicePipelineConfig) -> AsyncIterator[PipelineEvent]:
     chunker = TextChunker()
     full_text: list[str] = []
 
-    phrase_queue: asyncio.Queue = asyncio.Queue(maxsize=8)
-    event_queue: asyncio.Queue = asyncio.Queue()
+    phrase_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=16)
+    event_queue: asyncio.Queue[Any] = asyncio.Queue()
 
     producer_error: list[BaseException] = []
 
@@ -500,55 +612,61 @@ async def llm_to_speech(*, messages: list[Message], config: VoicePipelineConfig)
 
         finally:
             await phrase_queue.put(_PHRASE_STREAM_DONE)
-            await event_queue.put(_PHRASE_STREAM_DONE)
+            await event_queue.put(_PRODUCER_STREAM_DONE)
+
+    async def tts_consumer() -> None:
+        try:
+            while True:
+                phrase = await phrase_queue.get()
+                if phrase is _PHRASE_STREAM_DONE:
+                    break
+
+                await event_queue.put(PipelineEvent(type="tts.started", data=phrase))
+                try:
+                    async for audio_chunk in text_to_speech(text=phrase, config=config):
+                        await event_queue.put(PipelineEvent(type="tts.audio", data=audio_chunk))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as tts_exc:
+                    logger.exception("TTS synthesis failed for phrase %r: %s", phrase, tts_exc)
+                    await event_queue.put(
+                        PipelineEvent(
+                            type="tts.error",
+                            data={"message": str(getattr(tts_exc, "detail", None) or tts_exc or type(tts_exc).__name__)},
+                        )
+                    )
+                await event_queue.put(PipelineEvent(type="tts.completed", data=phrase))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("TTS consumer failed unexpectedly: %s", exc)
+        finally:
+            await event_queue.put(_TTS_CONSUMER_DONE)
 
     producer_task = asyncio.create_task(producer())
+    tts_task = asyncio.create_task(tts_consumer())
 
     try:
         producer_done = False
-        consumer_done = False
+        tts_done = False
 
-        while not (producer_done and consumer_done):
-            while not event_queue.empty():
-                item = event_queue.get_nowait()
-                if item is _PHRASE_STREAM_DONE:
-                    producer_done = True
-                    break
-                yield item
-
-            if consumer_done:
-                if producer_done:
-                    break
-
-                item = await event_queue.get()
-                if item is _PHRASE_STREAM_DONE:
-                    producer_done = True
-                else:
-                    yield item
+        while not (producer_done and tts_done):
+            item = await event_queue.get()
+            if item is _PRODUCER_STREAM_DONE:
+                producer_done = True
                 continue
-
-            phrase = await phrase_queue.get()
-            if phrase is _PHRASE_STREAM_DONE:
-                consumer_done = True
+            if item is _TTS_CONSUMER_DONE:
+                tts_done = True
                 continue
-
-            yield PipelineEvent(type="tts.started", data=phrase)
-
-            async for audio_chunk in text_to_speech(text=phrase, config=config):
-                yield PipelineEvent(type="tts.audio", data=audio_chunk)
-
-            yield PipelineEvent(type="tts.completed", data=phrase)
-
-        while not event_queue.empty():
-            item = event_queue.get_nowait()
-            if item is not _PHRASE_STREAM_DONE:
-                yield item
+            yield item
 
     finally:
-        if not producer_task.done():
-            producer_task.cancel()
+        for task in (producer_task, tts_task):
+            if not task.done():
+                task.cancel()
+        for task in (producer_task, tts_task):
             try:
-                await producer_task
+                await task
             except (asyncio.CancelledError, Exception):
                 pass
 
@@ -943,10 +1061,74 @@ _TRIVIAL_GREETINGS = frozenset({
 })
 
 
+def _rtsi_status_line(tool_id: str, arguments: dict[str, Any]) -> str | None:
+    if tool_id == "root--browser":
+        return "Starting Chrome control…"
+    if not tool_id.startswith("root--browser--"):
+        return None
+    suffix = tool_id.split("--")[-1]
+    if suffix in ("open-tab", "navigate"):
+        raw_url = str(arguments.get("url") or "").strip()
+        if raw_url:
+            host = re.sub(r"^https?://", "", raw_url).split("/")[0]
+            return f"Opening {host}…" if suffix == "open-tab" else f"Loading {host}…"
+        return "Navigating…"
+    if suffix == "use-current-tab":
+        return "Inspecting current tab…"
+    if suffix == "switch-tab":
+        return "Switching tab…"
+    if suffix == "list-tabs":
+        return "Checking open tabs…"
+    if suffix in ("refresh-page", "read-text", "find-in-page"):
+        return "Reading page…"
+    if suffix == "click":
+        return "Clicking element…"
+    if suffix == "type-text":
+        return "Typing into page…"
+    if suffix == "press-key":
+        return f"Pressing {arguments.get('key', 'key')}…"
+    if suffix == "scroll":
+        return f"Scrolling {arguments.get('direction', 'page')}…"
+    if suffix == "record-comparison":
+        return "Checking page change…"
+    if suffix == "continue":
+        return "Continuing…"
+    if suffix == "take-screenshot":
+        return "Inspecting screen…"
+    if suffix in ("successful-termination", "unsuccessful-termination"):
+        return "Finishing…"
+    return None
+
+
 def _is_trivial_greeting(text: str) -> bool:
     cleaned = re.sub(r"[^\w\s]", "", (text or "").lower()).strip()
     cleaned = " ".join(cleaned.split())
     return cleaned in _TRIVIAL_GREETINGS
+
+
+_BROWSER_VERB_RE = re.compile(
+    r"\b(open|visit|go\s+to|navigate\s+to|click|tap|press|type|fill|scroll|switch\s+tab|close\s+tab|use\s+(this|current)\s+tab|look\s+at\s+(this|the)\s+page|search(?:\s+(?:it\s+)?up)?|look\s+(?:it\s+)?up|find|check)\b",
+    re.IGNORECASE,
+)
+_BROWSER_NOUN_RE = re.compile(
+    r"\b(chrome|browser|rtsi|tab|webpage|website|site|url|link|amazon|youtube|gmail|google|github|reddit|netflix|flipkart)\b|https?://|\.[a-z]{2,4}\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_BROWSER_CUE_RE = re.compile(
+    r"\b(in\s+chrome|on\s+chrome|in\s+the\s+browser|on\s+the\s+browser|rtsi|this\s+page|this\s+tab|current\s+tab|current\s+page|switch\s+tab|close\s+tab)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_browser_interaction_prompt(text: str) -> bool:
+    q = (text or "").strip()
+    if not q:
+        return False
+    if _EXPLICIT_BROWSER_CUE_RE.search(q):
+        return True
+    if _BROWSER_VERB_RE.search(q) and _BROWSER_NOUN_RE.search(q):
+        return True
+    return False
 
 
 
@@ -954,23 +1136,33 @@ def _prune_agent_messages(messages: list[Message], max_total_chars: int = 28000)
     """
     Ensure the agent message history stays well within the 16,128 context window.
     Preserves:
-      - messages[0]: AGENT_SYSTEM_PROMPT
-      - messages[1]: Initial user command / core context
-      - Latest 3 tool interactions (assistant tool call + tool result pairs)
-    Compacts older intermediate tool interactions to concise status markers.
+      - messages[0]: AGENT_SYSTEM_PROMPT (with compacted earlier steps appended)
+      - Latest user message (so multi-step Jinja templates always find the current query)
+      - Latest 3 tool interactions starting at an assistant boundary
     """
     total_chars = sum(len(str(m.content or "")) for m in messages)
     if total_chars <= max_total_chars or len(messages) <= 4:
         return messages
 
     system_msg = messages[0]
-    user_msg = messages[1]
-    history = messages[2:]
+    latest_user_idx = 1
+    for i in range(len(messages) - 1, 0, -1):
+        if messages[i].role == "user":
+            latest_user_idx = i
+            break
+    user_msg = messages[latest_user_idx]
 
-    # Keep the last 6 messages (3 assistant tool calls + 3 tool results) intact
+    history = [
+        m for idx, m in enumerate(messages[1:], start=1)
+        if idx != latest_user_idx and m.role != "system"
+    ]
+
     keep_count = min(6, len(history))
-    older = history[:-keep_count]
-    recent = history[-keep_count:]
+    split_at = len(history) - keep_count
+    while split_at < len(history) and history[split_at].role == "tool":
+        split_at += 1
+    older = history[:split_at]
+    recent = history[split_at:]
 
     summarized_actions = []
     for m in older:
@@ -979,12 +1171,15 @@ def _prune_agent_messages(messages: list[Message], max_total_chars: int = 28000)
                 fn = c.get("function") or {}
                 summarized_actions.append(f"Used `{fn.get('name')}`")
 
-    summary_note = Message(
+    compacted_system = Message(
         role="system",
-        content=f"[Context compacted: executed earlier actions: {', '.join(summarized_actions[:8])}]",
+        content=(
+            f"{str(system_msg.content or '').rstrip()}\n\n"
+            f"[Context compacted: executed earlier actions: {', '.join(summarized_actions[:8])}]"
+        ),
     )
 
-    return [system_msg, user_msg, summary_note] + recent
+    return [compacted_system, user_msg] + recent
 
 
 def _aggressively_compact_for_context(messages: list[Message]) -> list[Message]:
@@ -993,15 +1188,24 @@ def _aggressively_compact_for_context(messages: list[Message]) -> list[Message]:
         return messages
     system_msg = messages[0]
     user_msg = messages[1]
+    for m in reversed(messages[1:]):
+        if m.role == "user":
+            user_msg = m
+            break
     last_msg = messages[-1]
     emergency_content = str(last_msg.content or "")[:300]
-    return [
-        system_msg,
-        user_msg,
-        Message(
-            role="system",
-            content="[Context window exceeded: all prior steps were compacted. Proceed with the immediate next action.]"
+    compacted_system = Message(
+        role="system",
+        content=(
+            f"{str(system_msg.content or '').rstrip()}\n\n"
+            "[Context window exceeded: all prior steps were compacted. Proceed with the immediate next action.]"
         ),
+    )
+    if last_msg.role == "tool":
+        return [compacted_system, user_msg]
+    return [
+        compacted_system,
+        user_msg,
         Message(
             role=last_msg.role,
             tool_call_id=last_msg.tool_call_id,
@@ -1107,10 +1311,15 @@ async def agent_loop(
         return messages
 
     tools = quince_mcp.get_openai_tools(root_result)
+    known_root_tools = {t.get("function", {}).get("name") for t in tools}
+    has_browser_tool = "root--browser" in known_root_tools
+    mode = (getattr(config, "mode", "auto") or "auto").lower()
+    browser_intent = _is_browser_interaction_prompt(user_query)
+
     active_mode_prompt: str | None = None
     step_count = 0
     hop_limit = MCP_TOOL_CALL_LIMIT
-    max_hop_ceiling = 100
+    max_hop_ceiling = 40
     consecutive_errors = 0
     max_consecutive_errors = max(1, int(getattr(config, "max_consecutive_errors", 3) or 3))
     rtsi_active = False
@@ -1119,6 +1328,7 @@ async def agent_loop(
     last_non_rtsi_sig: tuple[str, str] | None = None
     non_rtsi_repeat_count = 0
     last_tool_id = "none"
+    pending_screenshot: dict[str, str] | None = None
 
     while step_count < hop_limit:
         step_count += 1
@@ -1130,59 +1340,113 @@ async def agent_loop(
         ]
 
         tool_call = None
-        try:
-            tool_call = await get_llm_response(
-                messages=request_messages,
-                config=config,
-                abstract_tool_use=True,
-                tools=tools,
-                max_tokens_override=AGENT_MAX_TOKENS,
-                repeat_penalty=AGENT_REPEAT_PENALTY,
-            )
-        except asyncio.CancelledError:
-            raise
-        except HTTPException as exc:
-            detail = str(exc.detail or "").lower()
-            if "exceed" in detail or "context" in detail or exc.status_code == 400:
-                logger.warning("Agent loop hit context size limit (%s). Compacting and retrying...", exc.detail)
-                compacted = _aggressively_compact_for_context(agent_messages)
-                compacted_request = compacted + [Message(role="system", content=reminder_content)]
-                try:
-                    tool_call = await get_llm_response(
-                        messages=compacted_request,
+        if step_count == 1 and mode == "rtsi" and has_browser_tool:
+            logger.info("RTSI mode=rtsi: bypassing router and entering root--browser directly")
+            tool_call = {
+                "id": "rtsi_direct_1",
+                "name": "root--browser",
+                "arguments": json.dumps({"goal": user_query}),
+            }
+        else:
+            try:
+                step_images = [pending_screenshot] if pending_screenshot and getattr(config, "cloud", False) else None
+                pending_screenshot = None
+                tool_call = await asyncio.wait_for(
+                    get_llm_response(
+                        messages=request_messages,
                         config=config,
                         abstract_tool_use=True,
                         tools=tools,
-                        max_tokens_override=AGENT_RETRY_MAX_TOKENS,
-                    )
-                    agent_messages = compacted
-                except asyncio.CancelledError:
-                    raise
-                except Exception as retry_exc:
-                    logger.error("Compaction retry also failed (%s). Concluding agent loop gracefully.", retry_exc)
-                    break
-            else:
-                logger.error("LLM call failed in agent loop: %s. Concluding agent loop gracefully.", exc)
-                break
-        except Exception as exc:
-            logger.error("Unexpected error in agent loop LLM call: %s. Concluding agent loop gracefully.", exc)
-            break
-
-        if not tool_call:
-            logger.warning("Agent received no tool call on first attempt - retrying once.")
-            try:
-                tool_call = await get_llm_response(
-                    messages=request_messages,
-                    config=config,
-                    abstract_tool_use=True,
-                    tools=tools,
-                    max_tokens_override=AGENT_RETRY_MAX_TOKENS,
-                    repeat_penalty=AGENT_RETRY_REPEAT_PENALTY,
+                        max_tokens_override=max(AGENT_MAX_TOKENS, 1024) if getattr(config, "cloud", False) else AGENT_MAX_TOKENS,
+                        repeat_penalty=AGENT_REPEAT_PENALTY,
+                        extra_images=step_images,
+                    ),
+                    timeout=45.0,
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception as retry_exc:
-                logger.error("Agent retry tool call failed: %s", retry_exc)
+            except asyncio.TimeoutError:
+                logger.error("Agent loop LLM step %d timed out after 45s", step_count)
+                if step_count == 1 and browser_intent and has_browser_tool:
+                    tool_call = {
+                        "id": "rtsi_timeout_fallback",
+                        "name": "root--browser",
+                        "arguments": json.dumps({"goal": user_query}),
+                    }
+                else:
+                    break
+            except HTTPException as exc:
+                detail = str(exc.detail or "").lower()
+                if "exceed" in detail or "context" in detail or exc.status_code == 400:
+                    logger.warning("Agent loop hit context size limit (%s). Compacting and retrying...", exc.detail)
+                    compacted = _aggressively_compact_for_context(agent_messages)
+                    compacted_request = compacted + [Message(role="system", content=reminder_content)]
+                    try:
+                        tool_call = await asyncio.wait_for(
+                            get_llm_response(
+                                messages=compacted_request,
+                                config=config,
+                                abstract_tool_use=True,
+                                tools=tools,
+                                max_tokens_override=AGENT_RETRY_MAX_TOKENS,
+                            ),
+                            timeout=45.0,
+                        )
+                        agent_messages = compacted
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as retry_exc:
+                        logger.error("Compaction retry also failed (%s). Concluding agent loop gracefully.", retry_exc)
+                        break
+                else:
+                    logger.error("LLM call failed in agent loop: %s. Concluding agent loop gracefully.", exc)
+                    break
+            except Exception as exc:
+                logger.exception("Unexpected error in agent loop LLM call: %s", exc)
+                break
+
+            if not tool_call:
+                logger.warning("Agent received no tool call on first attempt - retrying once.")
+                try:
+                    tool_call = await asyncio.wait_for(
+                        get_llm_response(
+                            messages=request_messages,
+                            config=config,
+                            abstract_tool_use=True,
+                            tools=tools,
+                            max_tokens_override=AGENT_RETRY_MAX_TOKENS,
+                            repeat_penalty=AGENT_RETRY_REPEAT_PENALTY,
+                        ),
+                        timeout=45.0,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as retry_exc:
+                    logger.error("Agent retry tool call failed: %s", retry_exc)
+
+            if step_count == 1 and has_browser_tool and not rtsi_active:
+                picked = (tool_call or {}).get("name")
+                no_match = not picked or picked not in known_root_tools
+                if browser_intent and picked != "root--browser":
+                    logger.info(
+                        "Programmatic RTSI fallback: overriding step-1 choice %r -> root--browser",
+                        picked,
+                    )
+                    tool_call = {
+                        "id": (tool_call or {}).get("id") or "rtsi_auto_1",
+                        "name": "root--browser",
+                        "arguments": json.dumps({"goal": user_query}),
+                    }
+                elif no_match:
+                    logger.info(
+                        "Router found no matching tool (%r); falling back to RTSI root--browser",
+                        picked,
+                    )
+                    tool_call = {
+                        "id": "rtsi_nomatch_1",
+                        "name": "root--browser",
+                        "arguments": json.dumps({"goal": user_query}),
+                    }
 
         if not tool_call:
             logger.error(
@@ -1216,6 +1480,11 @@ async def agent_loop(
             tool_id=tool_id,
             arguments=arguments,
         )
+
+        if emit_event is not None:
+            status_line = _rtsi_status_line(tool_id, arguments)
+            if status_line:
+                await emit_event(PipelineEvent(type="rtsi.status", data={"status": status_line}))
 
         agent_messages.append(
             Message(
@@ -1261,6 +1530,14 @@ async def agent_loop(
 
         while True:
             # Extract RTSI control metadata BEFORE sanitizing for the LLM
+            if isinstance(tool_call_result, dict) and "rtsi_screenshot" in tool_call_result:
+                raw_shot = tool_call_result.pop("rtsi_screenshot", None)
+                if isinstance(raw_shot, dict) and raw_shot.get("data_base64"):
+                    pending_screenshot = {
+                        "mime_type": str(raw_shot.get("mime_type") or "image/jpeg"),
+                        "data_base64": str(raw_shot["data_base64"]),
+                    }
+
             meta = extract_rtsi_metadata(tool_call_result)
             if meta.is_rtsi and not rtsi_active:
                 rtsi_active = True
@@ -1402,7 +1679,23 @@ async def agent_loop(
                 last_tool_id = current_tool_id
                 continue
 
-            # Non-await_user result handling: check termination, recoverable errors, repeat guard
+            # Non-await_user result handling: surface extension disconnect before terminate break
+            err_val = str(tool_call_result.get("error") or "").strip().lower()
+            err_code = str(tool_call_result.get("error_code") or "").strip().lower()
+            res_err = (
+                str(tool_call_result["result"].get("error") or "").strip().lower()
+                if isinstance(tool_call_result.get("result"), dict)
+                else ""
+            )
+            if (
+                not success
+                and (
+                    "extension_not_connected" in (err_val, err_code, res_err)
+                    or "extension not connected" in err_val
+                )
+            ):
+                raise RtsiExtensionNotConnectedError("Chrome extension not connected")
+
             if terminate:
                 should_break_outer = True
                 break
@@ -1484,6 +1777,9 @@ async def _run_conversational_turn(
 ) -> AsyncIterator[PipelineEvent]:
     """Shared turn execution for text_to_voice and voice_to_voice with live RTSI event streaming."""
     final_response = ""
+    partial_tokens: list[str] = []
+    turn_failed = False
+    was_cancelled = False
     try:
         # --------------------------------------------------------
         # BUILD CONVERSATION & RETRIEVE CONTEXT
@@ -1499,11 +1795,16 @@ async def _run_conversational_turn(
         # --------------------------------------------------------
         # AGENTIC LOOP (Quince MCP & RTSI only; bypassed for other Fruits & trivial greetings)
         # --------------------------------------------------------
-        skip_agent = (config.application != "quince") or (
-            is_voice
-            and config.application == "quince"
-            and bool(getattr(config, "fast_path_greetings", False))
-            and _is_trivial_greeting(user_text)
+        skip_agent = (
+            (config.application != "quince")
+            or (getattr(config, "mode", "auto") == "chat")
+            or (
+                is_voice
+                and config.application == "quince"
+                and getattr(config, "mode", "auto") != "rtsi"
+                and bool(getattr(config, "fast_path_greetings", False))
+                and _is_trivial_greeting(user_text)
+            )
         )
 
         if skip_agent:
@@ -1556,70 +1857,45 @@ async def _run_conversational_turn(
         # --------------------------------------------------------
         if getattr(config, "synthesize_speech", True):
             async for event in llm_to_speech(messages=speaking_conversation, config=config):
-                if event.type == "llm.final":
+                if event.type == "llm.token" and isinstance(event.data, str):
+                    partial_tokens.append(event.data)
+                elif event.type == "llm.final":
                     final_response = str(event.data)
                 yield event
         else:
-            full_tokens = []
             async for token in get_llm_response_stream(messages=speaking_conversation, config=config):
-                full_tokens.append(token)
+                partial_tokens.append(token)
                 yield PipelineEvent(type="llm.token", data=token)
-            final_response = "".join(full_tokens).strip()
+            final_response = "".join(partial_tokens).strip()
             yield PipelineEvent(type="llm.final", data=final_response)
 
     except asyncio.CancelledError:
+        was_cancelled = True
         raise
+    except RtsiExtensionNotConnectedError as exc:
+        turn_failed = True
+        logger.warning("RTSI aborted: %s", exc)
+        raise HTTPException(status_code=503, detail="Chrome extension not connected") from exc
     except Exception as exc:
+        turn_failed = True
         mode_name = "voice_to_voice" if is_voice else "text_to_voice"
-        logger.exception("%s turn encountered an error; falling back to spoken response: %s", mode_name, exc)
-        exc_str = str(exc).lower()
-        if "exceed" in exc_str or "context" in exc_str or "16128" in exc_str:
-            fallback_text = (
-                "The browser page generated more content than my memory window allows. "
-                "I have paused the action here. What would you like me to do next?"
-            )
-        elif "extension" in exc_str or "bridge" in exc_str or "not connected" in exc_str:
-            fallback_text = (
-                "The browser extension is not connected, so I cannot control the browser. "
-                "Please verify the extension is active in Chrome and connected."
-            )
-        elif is_voice:
-            fallback_text = (
-                "I encountered an issue while completing that request, but I am still listening. "
-                "Please try again or tell me how you would like to proceed."
-            )
-        else:
-            fallback_text = (
-                "I encountered an issue while completing that request, but I am still here. "
-                "Please try again or tell me how you would like to proceed."
-            )
-
-        final_response = fallback_text
-        yield PipelineEvent(type="llm.token", data=fallback_text)
-        yield PipelineEvent(type="llm.final", data=fallback_text)
-
-        if getattr(config, "synthesize_speech", True):
+        logger.exception("%s turn failed: %s", mode_name, exc)
+        raise
+    finally:
+        persisted_text = final_response.strip() or ("".join(partial_tokens).strip() if was_cancelled else "")
+        if persisted_text and not turn_failed:
             try:
-                async for audio_chunk in text_to_speech(text=fallback_text, config=config):
-                    yield PipelineEvent(type="tts.audio", data=audio_chunk)
-            except asyncio.CancelledError:
-                raise
+                if config.chat_id:
+                    tiered_context.append_chat_turn(
+                        application=config.application,
+                        chat_id=config.chat_id,
+                        user_text=user_text,
+                        assistant_text=persisted_text,
+                    )
+                else:
+                    append_chat_to_memory(application=config.application, content=persisted_text, source="assistant")
             except Exception:
-                logger.exception("Fallback text_to_speech failed in %s", mode_name)
-
-    if final_response:
-        try:
-            if config.chat_id:
-                tiered_context.append_chat_turn(
-                    application=config.application,
-                    chat_id=config.chat_id,
-                    user_text=user_text,
-                    assistant_text=final_response,
-                )
-            else:
-                append_chat_to_memory(application=config.application, content=final_response, source="assistant")
-        except Exception:
-            logger.exception("Failed to append final response to memory")
+                logger.exception("Failed to append final response to memory")
 
 
 async def text_to_voice(

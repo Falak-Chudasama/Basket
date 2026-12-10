@@ -20,6 +20,14 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _format_error_message(exc: Exception) -> str:
+    detail = getattr(exc, "detail", None)
+    if isinstance(detail, str) and detail.strip():
+        return detail.strip()
+    msg = str(exc).strip()
+    return msg or type(exc).__name__
+
+
 class VoiceSession:
     def __init__(self, websocket: WebSocket) -> None:
         self.ws = websocket
@@ -120,14 +128,22 @@ class VoiceSession:
             payload = {"application": self.application, **payload}
 
         async with self.send_lock:
-            await self.ws.send_json(payload)
+            try:
+                await self.ws.send_json(payload)
+            except (WebSocketDisconnect, RuntimeError):
+                logger.debug("Skipping send_json on closed WebSocket: type=%r", payload.get("type"))
 
     async def send_error(self, code: str, message: str) -> None:
-        logger.error("WS ERROR code=%s message=%s", code, message)
+        short_msg = (message or "").strip() or code
+        logger.error("WS ERROR code=%s message=%s", code, short_msg)
         await self.send_json({
             "type": "error",
             "code": code,
-            "message": message,
+            "message": short_msg,
+            "data": {
+                "code": code,
+                "message": short_msg,
+            },
         })
 
     # Qwen3-ASR / llama.cpp
@@ -207,7 +223,10 @@ class VoiceSession:
             counters["tts_chunks"] += 1
             counters["tts_bytes"] += len(audio_bytes)
             async with self.send_lock:
-                await self.ws.send_bytes(audio_bytes)
+                try:
+                    await self.ws.send_bytes(audio_bytes)
+                except (WebSocketDisconnect, RuntimeError):
+                    logger.debug("Skipping send_bytes on closed WebSocket")
             return
 
         await self.send_json(self._json_event(event))
@@ -236,6 +255,8 @@ class VoiceSession:
             rag_metadata_filter=cfg.rag_metadata_filter,
             rag_use_reranker=cfg.rag_use_reranker,
             fast_path_greetings=(app == "quince"),
+            mode=cfg.mode,
+            cloud=cfg.cloud,
         )
 
     def _build_text_pipeline_config(self, req: TextInputRequest) -> VoicePipelineConfig:
@@ -259,6 +280,8 @@ class VoiceSession:
             rag_top_k=req.rag_top_k,
             rag_metadata_filter=req.rag_metadata_filter,
             rag_use_reranker=req.rag_use_reranker,
+            mode=req.mode,
+            cloud=req.cloud,
         )
 
     async def run_pipeline(
@@ -351,7 +374,8 @@ class VoiceSession:
             cancelled = True
             raise
         except Exception as exc:
-            await self.send_error("pipeline_failed", str(exc))
+            logger.exception("VOICE PIPELINE failed")
+            await self.send_error("pipeline_failed", _format_error_message(exc))
         else:
             logger.info(
                 "VOICE PIPELINE finished after %.3fs",
@@ -420,7 +444,7 @@ class VoiceSession:
             raise
         except Exception as exc:
             logger.exception("TEXT PIPELINE failed")
-            await self.send_error("pipeline_failed", str(exc))
+            await self.send_error("pipeline_failed", _format_error_message(exc))
         finally:
             if cancelled:
                 await self._terminate_active_mcp_if_needed()
@@ -736,13 +760,20 @@ async def stt_stream(websocket: WebSocket) -> None:
     except Exception as exc:
         logger.warning("clear_session skipped during WS connect: %s", exc)
 
-    try:
-        session.session_chat_id = create_session(session.application)
-    except Exception as exc:
-        logger.warning("create_session skipped during WS connect: %s", exc)
+    # Defer MongoDB chat document creation until a turn produces a saved response.
+    session.session_chat_id = None
 
     try:
         await session.send_ready()
+        if session.application == "quince":
+            try:
+                bridge_status = await asyncio.wait_for(quince_mcp.get_bridge_status(), timeout=2.5)
+                await session.send_json({
+                    "type": "rtsi.bridge_status",
+                    "data": {"connected": bool(bridge_status.get("connected", False))},
+                })
+            except Exception:
+                pass
 
         while True:
             message = await websocket.receive()

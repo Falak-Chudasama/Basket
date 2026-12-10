@@ -1,8 +1,62 @@
+import json
 import os
+import re
 from pathlib import Path
+from typing import Any
 from dotenv import load_dotenv
 
 load_dotenv()
+
+
+def parse_api_keys(raw: Any) -> list[str]:
+    """Parse API keys from JSON arrays, bracketed lists, or comma/newline strings."""
+    if isinstance(raw, (list, tuple, set)):
+        items = [str(k).strip() for k in raw if str(k).strip()]
+    elif not raw:
+        items = []
+    else:
+        s = str(raw).strip()
+        if s.startswith("[") and s.endswith("]"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    items = [str(k).strip() for k in parsed if str(k).strip()]
+                else:
+                    items = []
+            except Exception:
+                found = re.findall(r"['\"]([^'\"]+)['\"]", s)
+                if found:
+                    items = [k.strip() for k in found if k.strip()]
+                else:
+                    s = s[1:-1]
+                    tokens = re.split(r"[,;\n]", s)
+                    items = [t.strip().strip("'\"[]") for t in tokens if t.strip().strip("'\"[]")]
+        else:
+            tokens = re.split(r"[,;\n]", s)
+            items = [t.strip().strip("'\"[]") for t in tokens if t.strip().strip("'\"[]")]
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for k in items:
+        if k and k not in seen:
+            seen.add(k)
+            unique.append(k)
+    return unique
+
+
+def get_gemini_api_keys() -> list[str]:
+    """Return configured Gemini API keys while preserving Google Cloud OAuth credentials separately."""
+    combined = (
+        parse_api_keys(os.getenv("GEMINI_API_KEYS", ""))
+        + parse_api_keys(os.getenv("GEMINI_API_KEY", ""))
+        + parse_api_keys(os.getenv("GOOGLE_API_KEYS", ""))
+        + parse_api_keys(os.getenv("GOOGLE_API_KEY", ""))
+    )
+    return parse_api_keys(combined)
+
+
+GEMINI_API_KEYS: list[str] = get_gemini_api_keys()
+GEMINI_MODEL_NAME: str = os.getenv("GEMINI_MODEL_NAME", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 
 MONGODB_URI = os.getenv("MONGODB_URI", "mongodb://127.0.0.1:10000/")
 BASKET_DB = os.getenv("BASKET_DB", "basket")

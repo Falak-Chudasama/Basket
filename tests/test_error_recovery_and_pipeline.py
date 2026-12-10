@@ -227,3 +227,44 @@ async def test_quince_voice_greeting_fast_path_only_triggers_for_pure_greetings(
     # 2. Greeting + command MUST NOT skip agent_loop
     _ = [e async for e in cp.voice_to_voice(audio_stream=audio_gen(), config=cfg, final_transcript_hint="hey open youtube")]
     assert agent_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_llm_to_speech_emits_tokens_before_tts_finishes(monkeypatch):
+    import asyncio
+
+    async def fake_stream(**kwargs):
+        yield "Hello world. "
+        await asyncio.sleep(0.01)
+        yield "Second sentence."
+
+    tts_gate = asyncio.Event()
+    tts_started = asyncio.Event()
+
+    async def slow_tts(*, text: str, config):
+        tts_started.set()
+        await tts_gate.wait()
+        yield b"\x00\x01" * 4
+
+    monkeypatch.setattr(cp, "get_llm_response_stream", fake_stream)
+    monkeypatch.setattr(cp, "text_to_speech", slow_tts)
+
+    cfg = cp.VoicePipelineConfig(application="quince", synthesize_speech=True)
+    stream = cp.llm_to_speech(messages=[Message(role="user", content="hi")], config=cfg)
+
+    seen_tokens: list[str] = []
+    seen_audio = False
+
+    async def _drive():
+        nonlocal seen_audio
+        async for ev in stream:
+            if ev.type == "llm.token":
+                seen_tokens.append(str(ev.data))
+                if len(seen_tokens) >= 2:
+                    tts_gate.set()
+            elif ev.type == "tts.audio":
+                seen_audio = True
+
+    await asyncio.wait_for(_drive(), timeout=2.0)
+    assert "".join(seen_tokens) == "Hello world. Second sentence."
+    assert seen_audio is True

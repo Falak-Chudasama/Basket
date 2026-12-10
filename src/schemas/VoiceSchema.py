@@ -95,6 +95,16 @@ class VoiceStartRequest(BaseModel):
         description="Whether to execute neural cross-encoder reranking.",
     )
 
+    mode: Literal["auto", "chat", "rtsi"] = Field(
+        default="auto",
+        description="Routing mode: auto, chat, or deterministic rtsi.",
+    )
+    cloud: bool = Field(
+        default=False,
+        description="Use cloud Gemini API instead of local llama-server for all text generation.",
+    )
+
+
 class TextInputRequest(BaseModel):
     """Configuration and text input for a Basket chat turn."""
 
@@ -114,36 +124,6 @@ class TextInputRequest(BaseModel):
         default="quince",
         min_length=1,
         description="Application identifier for namespace isolation.",
-    )
-
-    chat_id: str | None = Field(
-        default=None,
-        description="Optional chat session identifier for tiered RAG memory.",
-    )
-
-    retrieve_chat: bool = Field(
-        default=True,
-        description="Whether to retrieve conversational context from volatile chat store.",
-    )
-
-    retrieve_notes: bool = Field(
-        default=True,
-        description="Whether to retrieve long-term knowledge from persistent notes store.",
-    )
-
-    rag_top_k: int | None = Field(
-        default=None,
-        description="Dynamic number of top RAG chunks retrieved for this voice turn.",
-    )
-
-    rag_metadata_filter: dict[str, Any] | None = Field(
-        default=None,
-        description="Dynamic metadata filter applied to RAG retrieval.",
-    )
-
-    rag_use_reranker: bool = Field(
-        default=False,
-        description="Whether to execute neural cross-encoder reranking.",
     )
 
     chat_id: str | None = Field(
@@ -184,10 +164,19 @@ class TextInputRequest(BaseModel):
         description="Whether to execute neural cross-encoder reranking.",
     )
 
+    mode: Literal["auto", "chat", "rtsi"] = Field(
+        default="auto",
+        description="Routing mode: auto, chat, or deterministic rtsi.",
+    )
+    cloud: bool = Field(
+        default=False,
+        description="Use cloud Gemini API instead of local llama-server for all text generation.",
+    )
+
     @field_validator("text")
     @classmethod
     def validate_non_empty_text(cls, v: str) -> str:
         stripped = v.strip()
         if not stripped:
             raise ValueError("text cannot be empty or whitespace only")
-        return stripped
+        return stripped

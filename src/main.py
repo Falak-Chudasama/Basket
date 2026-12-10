@@ -19,12 +19,16 @@ from src.apis.chat import chatRouter
 from src.apis.auth import authRouter
 from src.socket.ws import router as wsRouter
 from src.jobs.jobs import run_jobs
+from src.clients.gemini_llm import close_gemini_clients
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await run_jobs()
-    yield
+    try:
+        yield
+    finally:
+        await close_gemini_clients()
 
 app = FastAPI(
     title="Basket",
@@ -92,3 +96,12 @@ from src.clients.quince_mcp import quince_mcp
 async def hello():
     tools = await quince_mcp.tool_call("root")
     return {"tools": tools}
+
+
+@app.get("/rtsi/status")
+async def rtsi_status():
+    status = await quince_mcp.get_bridge_status()
+    return {
+        "bridge_connected": bool(status.get("connected", False)),
+        "state": status.get("state", "unknown"),
+    }

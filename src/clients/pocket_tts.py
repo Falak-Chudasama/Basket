@@ -33,7 +33,8 @@ def _translate_http_error(exc: Exception) -> HTTPException:
             status_code=502,
             detail=f"Pocket TTS returned {exc.response.status_code}: {exc.response.text}",
         )
-    return HTTPException(status_code=502, detail=f"Could not connect to Pocket TTS: {exc}")
+    detail = str(exc).strip() or type(exc).__name__
+    return HTTPException(status_code=502, detail=f"Pocket TTS error: {detail}")
 
 
 # ============================================================

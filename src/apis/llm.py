@@ -16,6 +16,11 @@ from src.clients.llama_llm import (
     _chat_completion_non_streaming,
     _chat_completion_streaming,
 )
+from src.clients.gemini_llm import (
+    gemini_chat_completion_non_streaming,
+    gemini_chat_completion_streaming,
+    gemini_key_manager,
+)
 
 llmRouter = APIRouter(
     prefix="/llm",
@@ -77,6 +82,16 @@ async def chat(
 ):
     headers = _prepare_headers(response, x_basket_application, x_request_id)
     try:
+        if req.cloud:
+            if not req.messages:
+                raise HTTPException(status_code=400, detail="At least one message is required.")
+            if req.stream:
+                return await gemini_chat_completion_streaming(
+                    req,
+                    application=x_basket_application,
+                    request_id=headers["X-Request-ID"],
+                )
+            return await gemini_chat_completion_non_streaming(req)
         return await _chat(
             req,
             application=x_basket_application,
@@ -114,6 +129,7 @@ class CompletionRequest(BaseModel):
     seed: Optional[int] = Field(default=None, description="Random seed.")
     model: Optional[str] = Field(default=None, description="Target model identifier.")
     stream: bool = Field(default=False, description="Whether to stream response via Server-Sent Events.")
+    cloud: bool = Field(default=False, description="Use cloud Gemini API instead of local llama.cpp.")
 
 
 @llmRouter.post("/completion")
@@ -189,16 +205,27 @@ async def completion_endpoint(
         seed=req.seed,
         model=req.model,
         grammar=req.grammar,
+        cloud=req.cloud,
     )
 
     if req.stream:
+        if req.cloud:
+            return await gemini_chat_completion_streaming(
+                chat_req,
+                application=app_name,
+                request_id=headers["X-Request-ID"],
+            )
         return await _chat_completion_streaming(
             chat_req,
             application=app_name,
             request_id=headers["X-Request-ID"],
         )
 
-    raw_res = await _chat_completion_non_streaming(chat_req)
+    raw_res = (
+        await gemini_chat_completion_non_streaming(chat_req)
+        if req.cloud
+        else await _chat_completion_non_streaming(chat_req)
+    )
     content = ""
     model_name = req.model
     usage = {}
@@ -218,6 +245,11 @@ async def completion_endpoint(
         "usage": usage,
         "raw": raw_res,
     }
+
+
+@llmRouter.get("/cloud/status")
+async def get_cloud_status():
+    return gemini_key_manager.status()
 
 
 @llmRouter.get("/models")

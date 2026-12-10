@@ -371,3 +371,95 @@ async def test_await_user_aborts_safely_on_no_or_timeout(monkeypatch, mode):
     assert "root--chat" not in [c[0] for c in fake_mcp.calls]
     assert ("root--browser--provide-answer", {"answer": "no"}) in fake_mcp.calls
     assert "root--browser--unsuccessful-termination" in [c[0] for c in fake_mcp.calls]
+
+
+@pytest.mark.asyncio
+async def test_rtsi_mode_skips_router_and_surfaces_extension_disconnect(monkeypatch):
+    fake_mcp = FakeQuinceMCP({
+        "root": [{"success": True, "children": [_tool_schema("root--browser"), _tool_schema("root--chat")]}],
+        "root--browser": [{
+            "success": False,
+            "error": "Chrome extension not connected",
+            "error_code": "extension_not_connected",
+            "children": [],
+        }],
+    })
+
+    llm_calls = 0
+
+    async def fake_llm(**kwargs):
+        nonlocal llm_calls
+        llm_calls += 1
+        return {"id": "unexpected", "name": "root--chat", "arguments": "{}"}
+
+    monkeypatch.setattr(cp, "quince_mcp", fake_mcp)
+    monkeypatch.setattr(cp, "get_llm_response", fake_llm)
+
+    cfg = cp.VoicePipelineConfig(application="quince", synthesize_speech=False, mode="rtsi")
+    with pytest.raises(cp.RtsiExtensionNotConnectedError, match="Chrome extension not connected"):
+        await cp.agent_loop(messages=[Message(role="user", content="Open Amazon in Chrome")], config=cfg)
+
+    assert llm_calls == 0
+    assert fake_mcp.calls[1][0] == "root--browser"
+
+
+@pytest.mark.asyncio
+async def test_auto_mode_browser_prompt_falls_back_to_rtsi_when_router_picks_chat(monkeypatch):
+    fake_mcp = FakeQuinceMCP({
+        "root": [{"success": True, "children": [_tool_schema("root--browser"), _tool_schema("root--chat")]}],
+        "root--browser": [{
+            "success": True,
+            "was_category_call": True,
+            "mode_prompt": "RTSI MODE",
+            "rtsi": {"state": "ENTRY", "max_hops": 5},
+            "children": [_tool_schema("root--browser--successful-termination")],
+        }],
+        "root--browser--successful-termination": [{
+            "success": True,
+            "terminate": True,
+            "children": [],
+            "message": "Opened Amazon.",
+        }],
+    })
+
+    llm_calls = iter([
+        {"id": "c1", "name": "root--chat", "arguments": "{}"},
+        {"id": "c2", "name": "root--browser--successful-termination", "arguments": "{}"},
+    ])
+
+    async def fake_llm(**kwargs):
+        return next(llm_calls)
+
+    monkeypatch.setattr(cp, "quince_mcp", fake_mcp)
+    monkeypatch.setattr(cp, "get_llm_response", fake_llm)
+
+    cfg = cp.VoicePipelineConfig(application="quince", synthesize_speech=False, mode="auto")
+    await cp.agent_loop(messages=[Message(role="user", content="Open Amazon in Chrome")], config=cfg)
+
+    called_tools = [c[0] for c in fake_mcp.calls]
+    assert "root--chat" not in called_tools
+    assert "root--browser" in called_tools
+    assert "root--browser--successful-termination" in called_tools
+
+
+def test_prune_agent_messages_keeps_latest_user_and_no_middle_system_and_amazon_search_matches():
+    assert cp._is_browser_interaction_prompt(
+        "On amazon, search it up the price of NVIDIA RTX 5090, and are the specs and all"
+    )
+
+    msgs = [
+        Message(role="system", content="SYS"),
+        Message(role="user", content="Hey"),
+        Message(role="assistant", content="Hi!"),
+        Message(role="user", content="On amazon, search RTX 5090"),
+        Message(role="assistant", content="", tool_calls=[{"id": "1", "function": {"name": "root--browser", "arguments": "{}"}}]),
+        Message(role="tool", tool_call_id="1", content="x" * 1000),
+        Message(role="assistant", content="", tool_calls=[{"id": "2", "function": {"name": "root--browser--open-tab", "arguments": "{}"}}]),
+        Message(role="tool", tool_call_id="2", content="y" * 1000),
+    ]
+    pruned = cp._prune_agent_messages(msgs, max_total_chars=500)
+    assert pruned[0].role == "system"
+    assert "[Context compacted:" in str(pruned[0].content)
+    assert pruned[1].role == "user"
+    assert pruned[1].content == "On amazon, search RTX 5090"
+    assert all(m.role != "system" for m in pruned[1:])

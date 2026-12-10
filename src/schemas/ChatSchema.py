@@ -25,3 +25,5 @@ class ChatRequest(BaseModel):
     tools: list[dict[str, Any]] = []
     tool_choice: Literal["required", "auto", "none"] = "none"
     is_tool_call_request: bool = False
+    cloud: bool = False
+    extra_images: list[dict[str, str]] = Field(default_factory=list)
