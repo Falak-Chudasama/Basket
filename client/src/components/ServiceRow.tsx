@@ -2,7 +2,6 @@ import React, { useState } from 'react'
 import { Play, Square, RotateCw, FileText, AlertTriangle } from 'lucide-react'
 import { api } from '../api/client'
 import { useToast } from '../context/ToastContext'
-import { playEnter, playBack } from '../lib/sound'
 import { getServiceIcon, SERVICE_DEVICE_FALLBACK } from '../lib/serviceIcons'
 import type { ServiceStatus } from '../types/api'
 
@@ -27,12 +26,6 @@ export const ServiceRow: React.FC<ServiceRowProps> = ({ service, onMutated, onVi
   const device = service.device || SERVICE_DEVICE_FALLBACK[service.id] || null
 
   const handleAction = async (action: 'start' | 'end' | 'restart') => {
-    if (action === 'end') {
-      playBack()
-    } else {
-      playEnter()
-    }
-
     try {
       setOperating(action)
       const actionLabels = { start: 'Starting', end: 'Stopping', restart: 'Restarting' }
@@ -57,7 +50,6 @@ export const ServiceRow: React.FC<ServiceRowProps> = ({ service, onMutated, onVi
   }
 
   const handleLogsClick = () => {
-    playEnter()
     onViewLogs(service.id)
   }
 

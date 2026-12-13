@@ -4,7 +4,6 @@ import { LogViewer } from '../components/LogViewer'
 import { RouteMatrix } from '../components/RouteMatrix'
 import { OperationHistory } from '../components/OperationHistory'
 import { SegmentedControl, type SegmentOption } from '../components/SegmentedControl'
-import { playScroll } from '../lib/sound'
 import { useShiftArrowCycle } from '../lib/keyboard'
 import type { ServiceStatus, RouteStatus, OperationRecord } from '../types/api'
 
@@ -39,7 +38,6 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
     items: SUB_TABS,
     current: subTab,
     onSelect: setSubTab,
-    onCycle: playScroll,
   })
 
   const subTabOptions: SegmentOption<SubTab>[] = [

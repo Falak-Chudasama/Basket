@@ -24,6 +24,7 @@ env/
 !.env.example
 client_secret*.json
 credentials*.json
+infrastructure/.oauth_fernet.key
 
 
 # Process Manager Runtime & State Files

@@ -1,6 +1,5 @@
 import React, { useState, useRef, useEffect, type ReactNode } from 'react'
 import { ChevronDown, Check } from 'lucide-react'
-import { playEnter, playScroll } from '../lib/sound'
 
 export interface SelectOption {
   value: string
@@ -64,13 +63,11 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
 
   const handleToggle = () => {
     if (disabled) return
-    playEnter()
     setIsOpen(prev => !prev)
   }
 
   const handleSelect = (val: string) => {
     if (val !== value) {
-      playScroll()
       onChange(val)
     }
     setIsOpen(false)

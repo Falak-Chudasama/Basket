@@ -630,6 +630,20 @@ def _build_generate_config(
     elif isinstance(request.stop, list):
         stop_sequences = [str(s) for s in request.stop if s is not None] or None
 
+    thinking_cfg = None
+    thinking_cls = getattr(types, "ThinkingConfig", None)
+    # Only attach ThinkingConfig when thinking is explicitly requested; passing thinking_budget=0
+    # causes 400 INVALID_ARGUMENT on thinking-enabled models such as gemini-3.5-flash-lite.
+    if (
+        thinking_cls is not None
+        and bool(getattr(request, "thinking", False))
+        and not (tools_cfg and (request.is_tool_call_request or request.tool_choice == "required"))
+    ):
+        try:
+            thinking_cfg = thinking_cls(thinking_budget=-1)
+        except Exception:
+            thinking_cfg = None
+
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
         tools=tools_cfg,
@@ -642,6 +656,7 @@ def _build_generate_config(
         seed=request.seed,
         response_mime_type=response_mime,
         response_json_schema=response_json_schema,
+        **({"thinking_config": thinking_cfg} if thinking_cfg is not None else {}),
     )
     return config, tool_names
 

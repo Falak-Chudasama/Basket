@@ -1,4 +1,6 @@
+import base64
 import httpx
+import io
 import json
 import logging
 import re
@@ -12,7 +14,9 @@ from src.core.configs import (
     LLM_HOST,
     LLM_PORT,
     LLM_DEFAULT_ID,
-    LLM_ROOT_SYSTEM_PROMPT
+    LLM_ROOT_SYSTEM_PROMPT,
+    LOCAL_VISION_ENABLED,
+    LOCAL_MAX_IMAGE_BYTES,
 )
 from src.schemas.ChatSchema import ChatRequest
 
@@ -363,7 +367,46 @@ def _get_tool_list_message(tools: list[dict[str, Any]]) -> str:
 
     return "\n".join(lines)
 
-def _build_message(request: ChatRequest):
+def _optimize_image_b64(b64: str, mime: str, max_bytes: int = LOCAL_MAX_IMAGE_BYTES) -> tuple[str, str]:
+    """Optimize image payload for local vision context limits using stdlib/optional PIL."""
+    try:
+        raw = base64.b64decode(b64)
+    except Exception:
+        return b64, mime
+    if len(raw) <= max_bytes:
+        return b64, mime
+    try:
+        from PIL import Image
+        img = Image.open(io.BytesIO(raw))
+        img.thumbnail((1280, 1280))
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=68, optimize=True)
+        compressed = buf.getvalue()
+        if len(compressed) < len(raw):
+            return base64.b64encode(compressed).decode("ascii"), "image/jpeg"
+    except Exception:
+        pass
+    return b64, mime
+
+
+def _build_image_parts(extra_images: list[dict[str, str]]) -> list[dict[str, Any]]:
+    parts: list[dict[str, Any]] = []
+    for img in (extra_images or [])[:2]:
+        b64 = str(img.get("data_base64") or "").strip()
+        if not b64:
+            continue
+        mime = str(img.get("mime_type") or "image/jpeg")
+        b64, mime = _optimize_image_b64(b64, mime)
+        parts.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime};base64,{b64}"},
+        })
+    return parts
+
+
+def _build_message(request: ChatRequest, *, include_images: bool = True):
     system_parts: list[str] = []
     conversation_messages: list[dict] = []
 
@@ -384,7 +427,7 @@ def _build_message(request: ChatRequest):
             system_parts.append(str(message.content))
             continue
 
-        item = {
+        item: dict[str, Any] = {
             "role": message.role,
             "content": message.content,
         }
@@ -396,6 +439,25 @@ def _build_message(request: ChatRequest):
             item["tool_call_id"] = message.tool_call_id
 
         conversation_messages.append(item)
+
+    # Local vision grounding: attach OpenAI image_url parts ONLY when backend supports vision
+    vision_enabled = LOCAL_VISION_ENABLED if request.local_vision is None else bool(request.local_vision)
+    if include_images and vision_enabled and request.extra_images:
+        img_parts = _build_image_parts(request.extra_images)
+        if img_parts:
+            visual_note = {"type": "text", "text": "[Visual screenshot attached for current screen grounding]"}
+            if conversation_messages and conversation_messages[-1].get("role") == "user":
+                existing = conversation_messages[-1].get("content")
+                if isinstance(existing, list):
+                    conversation_messages[-1]["content"] = list(existing) + img_parts + [visual_note]
+                else:
+                    text_part = {"type": "text", "text": str(existing or "")}
+                    conversation_messages[-1]["content"] = [text_part] + img_parts + [visual_note]
+            else:
+                conversation_messages.append({
+                    "role": "user",
+                    "content": img_parts + [visual_note],
+                })
 
     final_messages: list[dict] = []
 
@@ -409,15 +471,16 @@ def _build_message(request: ChatRequest):
 
     return final_messages
 
-def _build_request(request: ChatRequest, stream: bool):
+
+def _build_request(request: ChatRequest, stream: bool, *, include_images: bool = True):
     _validate_grammar_compatibility(request)
 
     payload = {
         "model": request.model or LLM_DEFAULT_ID,
-        "messages": _build_message(request),
+        "messages": _build_message(request, include_images=include_images),
         "stream": stream,
         "chat_template_kwargs": {
-            "enable_thinking": False
+            "enable_thinking": bool(getattr(request, "thinking", False))
         },
     }
 
@@ -434,7 +497,9 @@ def _build_request(request: ChatRequest, stream: bool):
         logger.debug("Tool-call grammar:\n%s", payload["grammar"])
 
         payload["temperature"] = 0
-        payload["repeat_penalty"] = 1.0
+        payload["repeat_penalty"] = (
+            request.repeat_penalty if request.repeat_penalty is not None else 1.0
+        )
     else:
         if request.grammar is not None:
             payload["grammar"] = request.grammar
@@ -468,8 +533,10 @@ def _content_to_text(content) -> str:
 
 def _abstract_response(content) -> str:
     text = _content_to_text(content)
-    response = text.split("</thinking>", 1)[-1].strip()
-    return response
+    for tag in ("</thinking>", "</think>"):
+        if tag in text:
+            text = text.split(tag, 1)[-1]
+    return text.strip()
 
 def _extract_stream_text(data: dict) -> str:
     choices = data.get("choices", [])
@@ -495,14 +562,30 @@ async def _chat_completion_non_streaming(request: ChatRequest):
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as http_client:
+            payload = _build_request(request, stream=False, include_images=True)
             response = await http_client.post(
                 CHAT_COMPLETION_URL,
-                json=_build_request(request, stream=False),
+                json=payload,
                 headers={
                     "Content-Type": "application/json",
                     "Accept": "application/json"
                 }
             )
+            # Graceful fallback if backend is text-only and rejected multimodal image parts
+            if (
+                response.status_code in (400, 415, 422, 500)
+                and request.extra_images
+                and any(tok in response.text.lower() for tok in ("image", "mmproj", "multimodal", "vision", "clip"))
+            ):
+                logger.warning("Local LLM rejected multimodal image payload (%s); retrying text-only.", response.status_code)
+                response = await http_client.post(
+                    CHAT_COMPLETION_URL,
+                    json=_build_request(request, stream=False, include_images=False),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Accept": "application/json"
+                    }
+                )
 
     except httpx.ConnectError:
         raise HTTPException(

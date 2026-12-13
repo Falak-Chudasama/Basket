@@ -1,6 +1,5 @@
 import React, { useRef, useEffect, useState } from 'react'
 import { LayoutDashboard, Cpu, TerminalSquare } from 'lucide-react'
-import { playEnter, playScroll } from '../lib/sound'
 
 export type ActiveTab = 'overview' | 'services' | 'diagnostics'
 
@@ -48,7 +47,6 @@ export const FloatingBottomBar: React.FC<FloatingBottomBarProps> = ({
 
   const handleSelect = (id: ActiveTab) => {
     if (id !== activeTab) {
-      playScroll()
       setActiveTab(id)
     }
   }

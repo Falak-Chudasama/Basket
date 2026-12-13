@@ -2,7 +2,6 @@ import React, { useState } from 'react'
 import { Server, Search, Sparkles, Database, Box } from 'lucide-react'
 import { ServiceRow } from '../components/ServiceRow'
 import { SegmentedControl, type SegmentOption } from '../components/SegmentedControl'
-import { playScroll } from '../lib/sound'
 import { useShiftArrowCycle } from '../lib/keyboard'
 import type { ServiceStatus } from '../types/api'
 
@@ -34,7 +33,6 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
     items: FILTER_ORDER,
     current: filter,
     onSelect: setFilter,
-    onCycle: playScroll,
   })
 
   const isAIMatch = (s: ServiceStatus) => ['llm', 'speech'].includes(s.category)

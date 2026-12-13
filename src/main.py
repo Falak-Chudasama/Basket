@@ -17,6 +17,7 @@ from src.apis.tts import ttsRouter
 from src.apis.context import context_router
 from src.apis.chat import chatRouter
 from src.apis.auth import authRouter
+from src.apis.integrations import integrations_router
 from src.socket.ws import router as wsRouter
 from src.jobs.jobs import run_jobs
 from src.clients.gemini_llm import close_gemini_clients
@@ -84,6 +85,7 @@ app.include_router(ttsRouter)
 app.include_router(context_router)
 app.include_router(chatRouter)
 app.include_router(authRouter)
+app.include_router(integrations_router)
 app.include_router(wsRouter)
 
 # Direct root-level completion alias

@@ -1,5 +1,4 @@
 import React, { useRef, useEffect, useState } from 'react'
-import { playScroll } from '../lib/sound'
 
 export interface SegmentOption<T extends string = string> {
   id: T
@@ -52,7 +51,6 @@ export function SegmentedControl<T extends string>({
 
   const handleSelect = (id: T) => {
     if (id !== value) {
-      playScroll()
       onChange(id)
     }
   }

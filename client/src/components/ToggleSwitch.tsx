@@ -1,5 +1,4 @@
 import React from 'react'
-import { playEnter, playBack } from '../lib/sound'
 
 interface ToggleSwitchProps {
   checked: boolean
@@ -30,13 +29,7 @@ export const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
 
   const handleToggle = () => {
     if (disabled) return
-    const next = !checked
-    if (next) {
-      playEnter()
-    } else {
-      playBack()
-    }
-    onChange(next)
+    onChange(!checked)
   }
 
   const handleKeyDown = (e: React.KeyboardEvent) => {

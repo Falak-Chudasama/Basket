@@ -6,7 +6,6 @@ import { ServicesView } from './views/ServicesView'
 import { DiagnosticsView } from './views/DiagnosticsView'
 import { api } from './api/client'
 import { useToast } from './context/ToastContext'
-import { useSound } from './context/SoundContext'
 import { isEditableTarget } from './lib/keyboard'
 import type { OverviewResponse, NginxStatus, RouteStatus, OperationRecord, SystemTelemetry } from './types/api'
 
@@ -14,7 +13,6 @@ const TABS: ActiveTab[] = ['overview', 'services', 'diagnostics']
 
 export const App: React.FC = () => {
   const { error } = useToast()
-  const { playScroll } = useSound()
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview')
   const [overview, setOverview] = useState<OverviewResponse | null>(null)
   const [telemetry, setTelemetry] = useState<SystemTelemetry | null>(null)
@@ -159,7 +157,6 @@ export const App: React.FC = () => {
           const nextTab = isRight
             ? TABS[(currentIndex + 1) % TABS.length]
             : TABS[(currentIndex - 1 + TABS.length) % TABS.length]
-          playScroll()
           return nextTab
         })
       }
@@ -167,7 +164,7 @@ export const App: React.FC = () => {
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [playScroll])
+  }, [])
 
   return (
     <div className="relative min-h-screen bg-[#F8F9F5] text-stone-900 dark:bg-[#121310] dark:text-stone-50 font-sans antialiased selection:bg-basket-DEFAULT/20 selection:text-basket-900 dark:selection:text-basket-100">

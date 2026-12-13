@@ -19,6 +19,7 @@ from src.core.configs import (
     GOOGLE_REDIRECT_URI,
 )
 from src.services.db.db import get_db
+from src.services.google.oauth_service import GoogleAuthError, get_google_oauth_manager
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,31 @@ async def google_auth_callback(
     """
     state_data = parse_state_payload(state)
     fruit = str(state_data.get("fruit", "plum")).lower()
+
+    # Check central Google Workspace PKCE OAuth state first (`gws_*`)
+    if state and state.startswith("gws_"):
+        if error:
+            logger.warning("Google Workspace OAuth error: error=%s description=%s", error, error_description)
+            return RedirectResponse(url="https://quince.jam/?google_auth=cancelled", status_code=302)
+        if not code:
+            return RedirectResponse(url="https://quince.jam/?google_auth=error&reason=missing_code", status_code=302)
+        try:
+            oauth_mgr = get_google_oauth_manager()
+            pending_state = oauth_mgr.lookup_pending_state(state)
+            if not pending_state:
+                return RedirectResponse(url="https://quince.jam/?google_auth=error&reason=invalid_state", status_code=302)
+            target_fruit = str(pending_state.get("fruit") or "quince").lower()
+            await oauth_mgr.complete_oauth_callback(code=code, state_doc=pending_state)
+            return RedirectResponse(url=f"https://{target_fruit}.jam/?google_auth=connected", status_code=302)
+        except GoogleAuthError as exc:
+            logger.warning("Google Workspace OAuth failed: %s", exc)
+            return RedirectResponse(
+                url=f"https://quince.jam/?google_auth=error&reason={exc.classified.category.value}",
+                status_code=302,
+            )
+        except Exception as exc:
+            logger.exception("Unhandled error during Google Workspace OAuth callback: %s", exc)
+            return RedirectResponse(url="https://quince.jam/?google_auth=error&reason=internal_error", status_code=302)
 
     # Determine default fallback redirect per fruit
     if fruit == "plum":

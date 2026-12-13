@@ -339,3 +339,64 @@ async def test_ws_barge_in_start_cancels_active_turn_and_terminates_mcp(monkeypa
     assert mcp_calls == ["terminate"]
     assert session.started is True
 
+
+@pytest.mark.asyncio
+async def test_ws_voice_start_buffers_early_audio_and_empty_stop_completes(monkeypatch):
+    fake_ws = FakeWebSocket()
+    session = ws_mod.VoiceSession(fake_ws)
+    session.application = "quince"
+
+    connect_gate = asyncio.Event()
+    connect_entered = asyncio.Event()
+    received_audio: list[bytes] = []
+
+    class SlowSTT:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def connect(self):
+            connect_entered.set()
+            await connect_gate.wait()
+
+        async def send_audio(self, pcm: bytes):
+            received_audio.append(pcm)
+
+        async def clear(self):
+            pass
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(ws_mod, "LlamaRealtimeSession", SlowSTT)
+
+    start_task = asyncio.create_task(
+        session.handle_control_message(
+            json.dumps({"type": "start", "application": "quince", "synthesize_speech": False})
+        )
+    )
+    await asyncio.wait_for(connect_entered.wait(), timeout=1.0)
+
+    # Audio frame arriving while _start_stt() is still connecting must buffer, not error
+    await session.handle_audio_frame(b"\x01\x00\x02\x00")
+    assert not any(m.get("type") == "error" for m in fake_ws.sent_json)
+
+    connect_gate.set()
+    await asyncio.wait_for(start_task, timeout=1.0)
+
+    assert session.started is True
+    assert received_audio == [b"\x01\x00\x02\x00"]
+    started_evt = [m for m in fake_ws.sent_json if m.get("type") == "started"][-1]
+    assert started_evt["mode"] == "voice_to_voice"
+    assert started_evt["data"]["mode"] == "voice_to_voice"
+    assert session._build_voice_pipeline_config(session.require_config()).synthesize_speech is False
+
+    # Empty audio stop on another turn emits stt.final + pipeline.completed cleanly
+    session2 = ws_mod.VoiceSession(FakeWebSocket())
+    session2.application = "quince"
+    session2.started = True
+    await session2.handle_control_message(json.dumps({"type": "stop"}))
+    types = [m.get("type") for m in session2.ws.sent_json]
+    assert "stt.final" in types
+    assert "pipeline.completed" in types
+
+

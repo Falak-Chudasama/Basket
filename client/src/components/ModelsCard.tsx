@@ -2,7 +2,6 @@ import React, { useState } from 'react'
 import { Play, Square, RotateCw } from 'lucide-react'
 import { api } from '../api/client'
 import { useToast } from '../context/ToastContext'
-import { playEnter, playBack } from '../lib/sound'
 import type { ServiceStatus } from '../types/api'
 
 interface ModelsCardProps {
@@ -36,12 +35,6 @@ export const ModelsCard: React.FC<ModelsCardProps> = ({ services, onMutated }) =
   const isAnyRunning = activeCount > 0
 
   const handleAction = async (action: 'start' | 'end' | 'restart') => {
-    if (action === 'end') {
-      playBack()
-    } else {
-      playEnter()
-    }
-
     try {
       setOperating(action)
       let res

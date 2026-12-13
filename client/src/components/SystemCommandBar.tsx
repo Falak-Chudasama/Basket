@@ -10,7 +10,6 @@ import {
 } from 'lucide-react'
 import { api } from '../api/client'
 import { useToast } from '../context/ToastContext'
-import { playEnter, playBack } from '../lib/sound'
 import type { NginxStatus, OverviewMetrics } from '../types/api'
 
 interface SystemCommandBarProps {
@@ -40,12 +39,6 @@ export const SystemCommandBar: React.FC<SystemCommandBarProps> = ({
 
   // Nginx Actions
   const handleNginxAction = async (action: 'start' | 'stop' | 'reload' | 'validate') => {
-    if (action === 'stop') {
-      playBack()
-    } else {
-      playEnter()
-    }
-
     try {
       setOperating(`nginx-${action}`)
       if (action === 'start') {
@@ -78,7 +71,6 @@ export const SystemCommandBar: React.FC<SystemCommandBarProps> = ({
 
   // Master Ecosystem Actions
   const handleStartAll = async () => {
-    playEnter()
     try {
       setOperating('eco-start')
       info('Starting Ecosystem')
@@ -94,7 +86,6 @@ export const SystemCommandBar: React.FC<SystemCommandBarProps> = ({
   }
 
   const handleRestartAll = async () => {
-    playEnter()
     try {
       setOperating('eco-restart')
       info('Restarting Ecosystem')
@@ -111,12 +102,10 @@ export const SystemCommandBar: React.FC<SystemCommandBarProps> = ({
 
   const handleStopAll = async () => {
     if (!confirmStopAll) {
-      playBack()
       setConfirmStopAll(true)
       setTimeout(() => setConfirmStopAll(false), 5000)
       return
     }
-    playBack()
     try {
       setOperating('eco-stop')
       setConfirmStopAll(false)

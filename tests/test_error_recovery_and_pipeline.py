@@ -15,8 +15,8 @@ async def test_recoverable_error_retries_and_succeeds(monkeypatch):
     seen_tool_messages: list[str] = []
 
     fake_mcp = FakeQuinceMCP({
-        "root": [{"success": True, "children": [_tool_schema("root--files--read", ["path"])]}],
-        "root--files--read": [
+        "root": [{"success": True, "children": [_tool_schema("root--files--read-file", ["path"])]}],
+        "root--files--read-file": [
             {
                 "success": False,
                 "error": "file_not_found",
@@ -34,8 +34,8 @@ async def test_recoverable_error_retries_and_succeeds(monkeypatch):
     })
 
     llm_calls = iter([
-        {"id": "c1", "name": "root--files--read", "arguments": '{"path": "a.txt"}'},
-        {"id": "c2", "name": "root--files--read", "arguments": '{"path": "b.txt"}'},
+        {"id": "c1", "name": "root--files--read-file", "arguments": '{"path": "a.txt"}'},
+        {"id": "c2", "name": "root--files--read-file", "arguments": '{"path": "b.txt"}'},
     ])
 
     async def fake_llm(*, messages, **kwargs):
@@ -58,8 +58,8 @@ async def test_recoverable_error_retries_and_succeeds(monkeypatch):
 @pytest.mark.asyncio
 async def test_recoverable_error_cap_exits_cleanly(monkeypatch):
     fake_mcp = FakeQuinceMCP({
-        "root": [{"success": True, "children": [_tool_schema("root--web--fetch", ["url"])]}],
-        "root--web--fetch": [{
+        "root": [{"success": True, "children": [_tool_schema("root--web--fetch-webpage", ["url"])]}],
+        "root--web--fetch-webpage": [{
             "success": False,
             "error": "network_error",
             "message": "Connection reset",
@@ -73,7 +73,7 @@ async def test_recoverable_error_cap_exits_cleanly(monkeypatch):
     async def fake_llm(**kwargs):
         nonlocal step
         step += 1
-        return {"id": f"c{step}", "name": "root--web--fetch", "arguments": f'{{"url": "https://x/{step}"}}'}
+        return {"id": f"c{step}", "name": "root--web--fetch-webpage", "arguments": f'{{"url": "https://x/{step}"}}'}
 
     monkeypatch.setattr(cp, "quince_mcp", fake_mcp)
     monkeypatch.setattr(cp, "get_llm_response", fake_llm)
@@ -88,8 +88,8 @@ async def test_recoverable_error_cap_exits_cleanly(monkeypatch):
 @pytest.mark.asyncio
 async def test_non_rtsi_repeat_call_guard(monkeypatch):
     fake_mcp = FakeQuinceMCP({
-        "root": [{"success": True, "children": [_tool_schema("root--system--status")]}],
-        "root--system--status": [{
+        "root": [{"success": True, "children": [_tool_schema("root--system--get-cpu-usage")]}],
+        "root--system--get-cpu-usage": [{
             "success": True,
             "terminate": False,
             "result": {"cpu": "10%"},
@@ -105,7 +105,7 @@ async def test_non_rtsi_repeat_call_guard(monkeypatch):
         for m in messages:
             if m.role == "system" and "Repeat-call notice" in str(m.content):
                 seen_hints.append(str(m.content))
-        return {"id": f"c{step}", "name": "root--system--status", "arguments": "{}"}
+        return {"id": f"c{step}", "name": "root--system--get-cpu-usage", "arguments": "{}"}
 
     monkeypatch.setattr(cp, "quince_mcp", fake_mcp)
     monkeypatch.setattr(cp, "get_llm_response", fake_llm)

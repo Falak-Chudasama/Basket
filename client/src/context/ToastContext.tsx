@@ -1,6 +1,5 @@
 import React, { createContext, useContext, useState, useCallback } from 'react'
 import { CheckCircle2, AlertCircle, Info, X } from 'lucide-react'
-import { playNotification, playFailed } from '../lib/sound'
 
 export type ToastType = 'success' | 'error' | 'info'
 
@@ -35,14 +34,6 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const addToast = useCallback((type: ToastType, title: string, message?: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).substring(2, 9)}`
     setToasts(prev => [...prev.slice(-3), { id, type, title, message }])
-
-    // Trigger audio pairing per Section 5.9:
-    // Success/info triggers playNotification(); error triggers playFailed()
-    if (type === 'error') {
-      playFailed()
-    } else {
-      playNotification()
-    }
 
     // Auto-dismiss exact 4200ms per Section 2.9 (motion.toast) & Section 5.9
     setTimeout(() => {

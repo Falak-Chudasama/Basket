@@ -103,6 +103,10 @@ class VoiceStartRequest(BaseModel):
         default=False,
         description="Use cloud Gemini API instead of local llama-server for all text generation.",
     )
+    synthesize_speech: bool = Field(
+        default=True,
+        description="Whether to synthesize TTS audio speech for this voice turn.",
+    )
 
 
 class TextInputRequest(BaseModel):
@@ -171,6 +175,10 @@ class TextInputRequest(BaseModel):
     cloud: bool = Field(
         default=False,
         description="Use cloud Gemini API instead of local llama-server for all text generation.",
+    )
+    synthesize_speech: bool = Field(
+        default=True,
+        description="Whether to synthesize TTS audio speech for this voice turn.",
     )
 
     @field_validator("text")

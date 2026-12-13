@@ -1,6 +1,7 @@
 from __future__ import annotations
 import asyncio
 import logging
+import re
 import time
 from typing import Any, Optional
 from bson import ObjectId
@@ -17,11 +18,27 @@ from src.services.vectordb.memory import Memory
 from src.services.bm25.bm25 import BM25
 from src.services.db.db import get_db
 from src.utils.utils import get_datetime
-from src.services.retrieval.chat_retriever import reciprocal_rank_fusion
+from src.services.retrieval.chat_retriever import reciprocal_rank_fusion, rerank
 
 logger = logging.getLogger(__name__)
 
-ALL_REGISTERED_FRUITS = ["banana", "plum", "kiwi", "quince", "lemon", "cherry"]
+ALL_REGISTERED_FRUITS = ["banana", "plum", "kiwi", "quince", "lemon", "cherry", "lychee"]
+
+_MEMORY_SECRET_PATTERNS = (
+    (re.compile(r"\b(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|ghp_[0-9A-Za-z]{20,})\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._-]{16,}"), r"\1[REDACTED_TOKEN]"),
+    (re.compile(r"(?i)\b((?:password|passwd|passcode|otp|one[- ]time\s*code|pin|cvv|cvc|api[_-]?key|secret|auth[_-]?token|access[_-]?token|refresh[_-]?token)\s*(?::|=|is)\s*)(?!\[REDACTED)([^\s,;\"'&]+)"), r"\1[REDACTED]"),
+    # 13-19 digit card numbers separated by spaces/dashes or contiguous
+    (re.compile(r"\b(?:\d[ -]?){13,19}\b"), "[REDACTED_PAYMENT]"),
+)
+
+
+def scrub_credentials_for_memory(text: str) -> str:
+    """Scrub passwords, OTPs, payment numbers, and auth/API tokens before saving into memory."""
+    out = str(text or "")
+    for pat, repl in _MEMORY_SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
 
 
 class TieredContextManager:
@@ -48,8 +65,9 @@ class TieredContextManager:
         self.persistent_vectordb = Memory(application="", collection_name="persistent_notes")
         self.persistent_bm25 = BM25()
 
-        # In-memory tracking
+        # In-memory tracking & per-application synchronization
         self._active_fruit_chats: dict[str, str | None] = {}
+        self._app_locks: dict[str, asyncio.Lock] = {}
         self._commands_cache: dict[str, list[dict[str, Any]]] = {}
         self._splitter = RecursiveCharacterTextSplitter(
             chunk_size=CHAT_CHUNK_SIZE,
@@ -57,46 +75,52 @@ class TieredContextManager:
             separators=["\n\n", "\n", ". ", "? ", "! ", ", ", " ", ""],
         )
 
+    def _get_app_lock(self, application: str) -> asyncio.Lock:
+        lock = self._app_locks.get(application)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._app_locks[application] = lock
+        return lock
+
     # =========================================================================
     # TIER 1: VOLATILE CHAT CONTEXT
     # =========================================================================
 
-    async def ensure_chat_indexed(self, application: str, chat_id: str) -> None:
-        """
-        Ensures the volatile vector and BM25 stores hold only the active chat_id for this fruit.
-        If chat_id changes or is newly initialized:
-          1. Purges prior chat candidates of this fruit.
-          2. Bootstraps and indexes historical messages from MongoDB <fruit>.chats ONCE.
-        If chat_id is unchanged:
-          Zero-overhead early exit (no re-indexing).
-        """
-        if not chat_id:
-            return
-
-        str_chat_id = str(chat_id)
-        current_active = self._active_fruit_chats.get(application)
-        if current_active == str_chat_id:
-            return
-
-        logger.info(
-            "Switching volatile chat context for app='%s': '%s' -> '%s'",
-            application,
-            current_active,
-            str_chat_id,
-        )
-
-        # 1. Purge volatile index for this application
+    def _purge_volatile_for_app(self, application: str) -> None:
         try:
             self.volatile_vectordb.delete_by_filter({"application": application})
         except Exception as exc:
             logger.warning("Error purging volatile vectordb for %s: %s", application, exc)
-
         try:
             self.volatile_bm25.delete_by_filter(metadata_filter={"application": application})
         except Exception as exc:
             logger.warning("Error purging volatile BM25 for %s: %s", application, exc)
 
-        # 2. Fetch existing messages from MongoDB <fruit>.chats
+    async def ensure_chat_indexed(self, application: str, chat_id: str) -> None:
+        """
+        Ensures the volatile vector and BM25 stores hold only the active chat_id for this fruit.
+        Serialized per application so concurrent requests for different chats cannot race.
+        """
+        if not chat_id:
+            return
+
+        str_chat_id = str(chat_id)
+        async with self._get_app_lock(application):
+            current_active = self._active_fruit_chats.get(application)
+            if current_active == str_chat_id:
+                return
+
+            logger.info(
+                "Switching volatile chat context for app='%s': '%s' -> '%s'",
+                application,
+                current_active,
+                str_chat_id,
+            )
+
+            # 1. Purge volatile index for this application
+            await asyncio.to_thread(self._purge_volatile_for_app, application)
+
+            # 2. Fetch existing messages from MongoDB <fruit>.chats
         try:
             db = get_db(application)
             query_filter: dict[str, Any] = {}
@@ -185,9 +209,16 @@ class TieredContextManager:
             return
 
         str_chat_id = str(chat_id)
+        safe_user_text = scrub_credentials_for_memory(user_text)
+        safe_assistant_text = scrub_credentials_for_memory(assistant_text)
+        if self._active_fruit_chats.get(application) != str_chat_id:
+            # Ensure session switch purges stale volatile entries even if retrieve_chat was False
+            self._purge_volatile_for_app(application)
+            self._active_fruit_chats[application] = str_chat_id
+
         now = get_datetime()
-        user_msg = {"role": "user", "content": user_text, "created_at": now}
-        asst_msg = {"role": "assistant", "content": assistant_text, "created_at": now}
+        user_msg = {"role": "user", "content": safe_user_text, "created_at": now}
+        asst_msg = {"role": "assistant", "content": safe_assistant_text, "created_at": now}
 
         # 1. Update MongoDB <fruit>.chats
         try:
@@ -239,8 +270,8 @@ class TieredContextManager:
         metas: list[dict[str, Any]] = []
 
         ts = time.time_ns()
-        if user_text and user_text.strip():
-            u_chunks = self._splitter.split_text(user_text)
+        if safe_user_text and safe_user_text.strip():
+            u_chunks = self._splitter.split_text(safe_user_text)
             for i, chunk in enumerate(u_chunks):
                 cid = f"{str_chat_id}:u:{ts}:{i}"
                 ids.append(cid)
@@ -254,8 +285,8 @@ class TieredContextManager:
                     "created_at": now,
                 })
 
-        if assistant_text and assistant_text.strip():
-            a_chunks = self._splitter.split_text(assistant_text)
+        if safe_assistant_text and safe_assistant_text.strip():
+            a_chunks = self._splitter.split_text(safe_assistant_text)
             for i, chunk in enumerate(a_chunks):
                 cid = f"{str_chat_id}:a:{ts}:{i}"
                 ids.append(cid)
@@ -377,6 +408,7 @@ class TieredContextManager:
         self.delete_note(application=application, note_id=str_nid)
 
         full_text = f"{title}\n\n{content}".strip() if title else str(content).strip()
+        full_text = scrub_credentials_for_memory(full_text)
         if not full_text:
             return 0
 
@@ -536,10 +568,11 @@ class TieredContextManager:
         top_k_chat: int = 4,
         top_k_notes: int = 3,
         metadata_filter: dict[str, Any] | None = None,
+        use_reranker: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
         """
         Executes hybrid retrieval across both stores:
-        1. Volatile Chat: Filtered by application and chat_id (higher rank priority).
+        1. Volatile Chat: Filtered strictly by application and chat_id (higher rank priority).
         2. Persistent Notes: Filtered by application and optional metadata.
         Returns:
           {"chat_chunks": [...], "notes_chunks": [...], "all_fused": [...]}
@@ -547,28 +580,40 @@ class TieredContextManager:
         chat_candidates: list[dict[str, Any]] = []
         notes_candidates: list[dict[str, Any]] = []
 
-        # 1. Retrieve from Volatile Chat Store (Ranked Higher)
+        # 1. Retrieve from Volatile Chat Store (strictly isolated to active chat_id)
         if retrieve_chat and chat_id:
             await self.ensure_chat_indexed(application, chat_id)
-            c_filter = {"application": application, "chat_id": str(chat_id)}
+            str_chat_id = str(chat_id)
+            c_filter = {"application": application, "chat_id": str_chat_id}
 
-            v_chat = self.volatile_vectordb.query_memory(
+            v_chat = await asyncio.to_thread(
+                self.volatile_vectordb.query_memory,
                 query=query,
                 n_result=top_k_chat * 2,
                 metadata_filter=c_filter,
             )
-            bm_chat = self.volatile_bm25.search(
+            bm_chat = await asyncio.to_thread(
+                self.volatile_bm25.search,
                 query=query,
                 n_result=top_k_chat * 2,
                 metadata_filter=c_filter,
             )
-            chat_candidates = reciprocal_rank_fusion(
+            fused_chat = reciprocal_rank_fusion(
                 vector_candidates=v_chat,
                 bm25_candidates=bm_chat,
                 rrf_k=60,
                 vector_weight=0.6,
                 bm25_weight=0.4,
-            )[:top_k_chat]
+            )
+            # Enforce exact conversation isolation on returned items
+            isolated_chat = [
+                c for c in fused_chat
+                if str((c.get("metadata") or {}).get("chat_id") or str_chat_id) == str_chat_id
+            ]
+            if use_reranker and isolated_chat:
+                chat_candidates = await rerank(query=query, candidates=isolated_chat, top_k=top_k_chat)
+            else:
+                chat_candidates = isolated_chat[:top_k_chat]
 
             for c in chat_candidates:
                 c["tier"] = "chat"
@@ -579,23 +624,29 @@ class TieredContextManager:
             if metadata_filter:
                 n_filter.update(metadata_filter)
 
-            v_notes = self.persistent_vectordb.query_memory(
+            v_notes = await asyncio.to_thread(
+                self.persistent_vectordb.query_memory,
                 query=query,
                 n_result=top_k_notes * 2,
                 metadata_filter=n_filter,
             )
-            bm_notes = self.persistent_bm25.search(
+            bm_notes = await asyncio.to_thread(
+                self.persistent_bm25.search,
                 query=query,
                 n_result=top_k_notes * 2,
                 metadata_filter=n_filter,
             )
-            notes_candidates = reciprocal_rank_fusion(
+            fused_notes = reciprocal_rank_fusion(
                 vector_candidates=v_notes,
                 bm25_candidates=bm_notes,
                 rrf_k=60,
                 vector_weight=0.5,
                 bm25_weight=0.5,
-            )[:top_k_notes]
+            )
+            if use_reranker and fused_notes:
+                notes_candidates = await rerank(query=query, candidates=fused_notes, top_k=top_k_notes)
+            else:
+                notes_candidates = fused_notes[:top_k_notes]
 
             for n in notes_candidates:
                 n["tier"] = "notes"

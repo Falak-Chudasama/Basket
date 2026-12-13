@@ -2,7 +2,6 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { RefreshCw, Copy, Check, Search, Terminal } from 'lucide-react'
 import { api } from '../api/client'
 import { useToast } from '../context/ToastContext'
-import { playEnter, playScroll, playNotification } from '../lib/sound'
 import { useShiftArrowCycle } from '../lib/keyboard'
 import { getServiceIcon } from '../lib/serviceIcons'
 import { ToggleSwitch } from './ToggleSwitch'
@@ -175,7 +174,6 @@ export const LogViewer: React.FC<LogViewerProps> = ({
     current: selectedServiceId,
     onSelect: onSelectService,
     axis: 'vertical',
-    onCycle: playScroll,
   })
 
   const handleTerminalScroll = () => {
@@ -188,23 +186,19 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   const handleCopy = () => {
     navigator.clipboard.writeText(lines.join('\n'))
     setCopied(true)
-    playNotification()
     success('Copied', 'Log lines copied to clipboard.')
     setTimeout(() => setCopied(false), 2000)
   }
 
   const handleServiceChange = (id: string) => {
-    playScroll()
     onSelectService(id)
   }
 
   const handleTailChange = (val: number) => {
-    playScroll()
     setTail(val)
   }
 
   const handleManualRefresh = () => {
-    playEnter()
     fetchLogs(false)
   }
 

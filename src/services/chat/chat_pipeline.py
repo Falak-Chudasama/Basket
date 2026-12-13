@@ -29,12 +29,41 @@ from src.core.configs import (
     AGENT_REPEAT_PENALTY,
     AGENT_RETRY_MAX_TOKENS,
     AGENT_RETRY_REPEAT_PENALTY,
+    AGENT_MAX_BROWSER_ACTIONS,
+    AGENT_MAX_MODEL_CALLS,
+    AGENT_MAX_MODEL_CALLS_CEILING,
+    AGENT_MAX_DURATION_S,
+    AGENT_RESERVED_VERIFICATION_CALLS,
+    AGENT_CONTEXT_CHAR_BUDGET,
+    AGENT_CLOUD_CONTEXT_CHAR_BUDGET,
 )
 from src.core.state import quince_chats
 from src.utils.utils import get_datetime
 from src.clients.quince_mcp import quince_mcp
 from src.schemas.QuinceMCPTool import extract_rtsi_metadata
 from src.services.context.tiered_context import tiered_context
+from src.services.chat.observation_manager import (
+    INTERNAL_CHUNK_TOOL_NAME,
+    INTERNAL_CHUNK_TOOL_SCHEMA,
+    ObservationBuffer,
+    format_tool_result_for_llm,
+)
+from src.services.chat.task_ledger import TaskLedger
+from src.services.chat.task_planner import create_task_plan
+from src.services.chat.execution_state import ExecutionState, save_execution_checkpoint
+from src.services.chat.execution_trace import ExecutionTraceRecorder
+from src.services.chat.model_router import resolve_role_allocation
+from src.services.chat.directive_storage import (
+    format_directive_confirmation,
+    get_app_db_memory,
+    process_storage_directives,
+)
+from src.services.security.approval_gateway import get_approval_gateway
+from src.services.google.oauth_service import get_google_oauth_manager
+from src.services.google.workspace_mcp import (
+    get_google_workspace_mcp,
+    parse_google_tool_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +105,14 @@ class VoicePipelineConfig:
     fast_path_greetings: bool = False
     mode: str = "auto"
     cloud: bool = False
+    local_vision: bool | None = None
+    allow_cloud_escalation: bool | None = None
+    planner_thinking: bool | None = None
+    executor_thinking: bool = False
+    planner_llm_enabled: bool = True
+    max_browser_actions: int | None = None
+    max_model_calls: int | None = None
+    max_duration_s: float | None = None
 
 
 class RtsiExtensionNotConnectedError(RuntimeError):
@@ -367,16 +404,22 @@ async def get_llm_response(
     max_tokens_override: int | None = None,
     repeat_penalty: float | None = None,
     extra_images: list[dict[str, str]] | None = None,
+    thinking: bool = False,
+    cloud_override: bool | None = None,
+    model_override: str | None = None,
+    temperature_override: float | None = None,
+    local_vision_override: bool | None = None,
 ):
     started_at = time.perf_counter()
-    logger.info("LLM START model=%r messages=%d (non-streaming)" , config.model, len(messages))
+    logger.info("LLM START model=%r messages=%d (non-streaming)", model_override or config.model, len(messages))
 
-    use_cloud = bool(getattr(config, "cloud", False))
+    use_cloud = bool(getattr(config, "cloud", False)) if cloud_override is None else bool(cloud_override)
+    lv = getattr(config, "local_vision", None) if local_vision_override is None else local_vision_override
     request = ChatRequest(
-        model=config.model,
+        model=model_override or config.model,
         messages=messages,
         stream=False,
-        temperature=config.temperature,
+        temperature=config.temperature if temperature_override is None else temperature_override,
         top_p=config.top_p,
         max_tokens=max_tokens_override if max_tokens_override is not None else config.max_tokens,
         repeat_penalty=repeat_penalty,
@@ -385,9 +428,11 @@ async def get_llm_response(
         system_prompt=config.system_prompt,
         abstracted=abstract,
         abstract_tool_use=abstract_tool_use,
+        thinking=bool(thinking),
         tools=tools,
         tool_choice="required" if tools else "none",
         cloud=use_cloud,
+        local_vision=lv,
         extra_images=extra_images or [],
     )
 
@@ -722,6 +767,7 @@ async def retrieve_context(
             top_k_chat=config.rag_top_k or 4,
             top_k_notes=3,
             metadata_filter=config.rag_metadata_filter,
+            use_reranker=bool(getattr(config, "rag_use_reranker", False)),
         )
         chat_chunks = tiered_res["chat_chunks"]
         notes_chunks = tiered_res["notes_chunks"]
@@ -799,6 +845,24 @@ async def retrieve_context(
                 )
             )
 
+    if config.retrieve_chat:
+        try:
+            stored_memories = await get_app_db_memory(config.application).get_all()
+        except Exception as exc:
+            logger.debug("Could not load persistent user memories for %s: %s", config.application, exc)
+            stored_memories = []
+
+        valid_memories = [
+            str(item.get("memory") or "").strip()
+            for item in (stored_memories or [])[-25:]
+            if isinstance(item, dict) and str(item.get("memory") or "").strip()
+        ]
+        if valid_memories:
+            mem_lines = "\n".join(f"- {m}" for m in valid_memories)
+            system_parts.append(
+                f"<USER_MEMORY>\nSaved 3rd-person facts about the user:\n{mem_lines}\n</USER_MEMORY>"
+            )
+
     if config.application == "quince":
         try:
             previous_response = quince_chats.get_immediate_previous_response()
@@ -844,7 +908,13 @@ ABSOLUTE RULES - THESE OVERRIDE EVERYTHING ELSE:
      extracting text from a URL, live weather forecasts, or REST/HTTP requests.
    - SYSTEM (root--system): Call root--system for PC hardware telemetry (CPU, RAM, GPU, 
      battery, disk, uptime), desktop windows, launching desktop software, screenshots, 
-     network ping, Wi-Fi status, volume/media, or system power.
+     network ping, Wi-Fi status, volume/media, audio devices, or system diagnostics/power.
+   - DESKTOP UI (root--desktop): Call root--desktop to inspect or operate native Windows 
+     applications (Notepad, VS Code, Explorer, Terminal, Settings, etc.) via UI Automation.
+   - GOOGLE WORKSPACE (root--google): Call root--google for Gmail, Google Calendar, 
+     Google Drive, Google Tasks, Google Docs, Google Sheets, and Google Contacts/People.
+   - PRODUCTIVITY (root--productivity): Call root--productivity for local Markdown notes, 
+     countdown timers, and persistent scheduled reminders.
    - CHAT (root--chat): Call root--chat for general conversation, greetings, advice, 
      or questions that do not need live tools.
 4. Once inside a category, choose the appropriate leaf tool or subcategory.
@@ -938,55 +1008,40 @@ def _log_agent_complete(steps_taken: int, final_action: str):
     sys.stdout.flush()
 
 
-def _clean_tool_result_for_llm(tool_call_result: dict[str, Any]) -> str:
+def _clean_tool_result_for_llm(
+    tool_call_result: dict[str, Any],
+    *,
+    obs_buffer: ObservationBuffer | None = None,
+    source_tool: str = "",
+) -> str:
     """
-    Extract only the essential execution result for the LLM tool history.
-    Omits massive 'children' lists (tool schemas) and RTSI control-only fields
-    ('mode_prompt', 'speak', 'replaces', 'max_hops', 'await_user') which are
-    extracted and handled before calling this function.
-    Preserves RTSI state, message, and page observation safely without breaking JSON.
+    Extract field-aware execution results for the LLM tool history.
+    Preserves RTSI metadata, page identity, refs, key facts, errors, and tail lines,
+    redacts secrets, and stores overflow text in `obs_buffer` for chunked retrieval.
     """
-    if not isinstance(tool_call_result, dict):
-        return str(tool_call_result)[:2000]
-
-    clean: dict[str, Any] = {}
-    for key in ("success", "message", "error", "rtsi", "result", "terminate", "recoverable"):
-        if key in tool_call_result and tool_call_result[key] is not None:
-            clean[key] = tool_call_result[key]
-
-    if not clean:
-        clean = {"message": tool_call_result.get("message", "Action executed.")}
-
-    # Bounded string values inside result to prevent giant DOM dumps
-    result_val = clean.get("result")
-    if isinstance(result_val, dict):
-        bounded_result: dict[str, Any] = {}
-        for rk, rv in result_val.items():
-            if isinstance(rv, str):
-                if len(rv) > 3000:
-                    bounded_result[rk] = rv[:2850] + "\n... [truncated for context safety]"
-                else:
-                    bounded_result[rk] = rv
-            elif isinstance(rv, list) and len(rv) > 15:
-                bounded_result[rk] = rv[:15] + [{"notice": f"... {len(rv)-15} additional items omitted"}]
-            else:
-                bounded_result[rk] = rv
-        clean["result"] = bounded_result
-
-    # Always serialize to valid JSON without ever string-slicing the dumped output
-    return json.dumps(clean, ensure_ascii=False)
+    return format_tool_result_for_llm(
+        tool_call_result,
+        obs_buffer=obs_buffer,
+        source_tool=source_tool,
+    )
 
 
 def _apply_replaces(
     agent_messages: list[Message],
-    replaces_history: list[tuple[int, str]],
+    replaces_history: list[tuple[Message, str]],
     replaces_key: str,
 ) -> None:
-    """Compact prior tool observations matching `replaces_key` so stale DOM snapshots do not stack."""
-    for idx, prev_key in replaces_history:
-        if prev_key != replaces_key or idx >= len(agent_messages):
+    """Compact prior tool observations matching `replaces_key` by Message identity."""
+    for entry in replaces_history:
+        if isinstance(entry[0], Message):
+            msg, prev_key = entry
+        else:
+            idx, prev_key = entry  # type: ignore[misc]
+            if idx >= len(agent_messages):
+                continue
+            msg = agent_messages[idx]
+        if prev_key != replaces_key:
             continue
-        msg = agent_messages[idx]
         raw = str(msg.content or "")
         try:
             data = json.loads(raw)
@@ -1000,6 +1055,7 @@ def _apply_replaces(
 
         changed = False
         result_obj = data.get("result")
+        obs_id_note = ""
         if isinstance(result_obj, dict):
             for field in ("observation", replaces_key):
                 if field in result_obj and result_obj[field] != "[superseded]":
@@ -1111,11 +1167,15 @@ _BROWSER_VERB_RE = re.compile(
     re.IGNORECASE,
 )
 _BROWSER_NOUN_RE = re.compile(
-    r"\b(chrome|browser|rtsi|tab|webpage|website|site|url|link|amazon|youtube|gmail|google|github|reddit|netflix|flipkart)\b|https?://|\.[a-z]{2,4}\b",
+    r"\b(chrome|browser|rtsi|tab|webpage|website|site|url|link|amazon|youtube|github|reddit|netflix|flipkart)\b|https?://|\.[a-z]{2,4}\b",
     re.IGNORECASE,
 )
 _EXPLICIT_BROWSER_CUE_RE = re.compile(
     r"\b(in\s+chrome|on\s+chrome|in\s+the\s+browser|on\s+the\s+browser|rtsi|this\s+page|this\s+tab|current\s+tab|current\s+page|switch\s+tab|close\s+tab)\b",
+    re.IGNORECASE,
+)
+_GOOGLE_WORKSPACE_CUE_RE = re.compile(
+    r"\b(gmail|email|inbox|calendar|meeting|free/busy|google\s+drive|gdrive|google\s+docs?|google\s+sheets?|spreadsheet|google\s+tasks?|contacts?)\b",
     re.IGNORECASE,
 )
 
@@ -1126,22 +1186,43 @@ def _is_browser_interaction_prompt(text: str) -> bool:
         return False
     if _EXPLICIT_BROWSER_CUE_RE.search(q):
         return True
+    if _GOOGLE_WORKSPACE_CUE_RE.search(q):
+        return False
     if _BROWSER_VERB_RE.search(q) and _BROWSER_NOUN_RE.search(q):
         return True
     return False
 
 
 
-def _prune_agent_messages(messages: list[Message], max_total_chars: int = 28000) -> list[Message]:
+def _estimate_message_chars(m: Message) -> int:
+    """Measure message character footprint including tool_calls JSON arguments and framing."""
+    total = len(str(m.content or "")) + 32
+    if m.tool_calls:
+        try:
+            total += len(json.dumps(m.tool_calls, ensure_ascii=False))
+        except Exception:
+            total += 128
+    return total
+
+
+def _estimate_messages_chars(messages: list[Message]) -> int:
+    return sum(_estimate_message_chars(m) for m in messages)
+
+
+def _prune_agent_messages(
+    messages: list[Message],
+    max_total_chars: int = AGENT_CONTEXT_CHAR_BUDGET,
+    *,
+    ledger: TaskLedger | None = None,
+) -> list[Message]:
     """
-    Ensure the agent message history stays well within the 16,128 context window.
-    Preserves:
-      - messages[0]: AGENT_SYSTEM_PROMPT (with compacted earlier steps appended)
-      - Latest user message (so multi-step Jinja templates always find the current query)
-      - Latest 3 tool interactions starting at an assistant boundary
+    Keep messages safely within the context window while preserving:
+      - messages[0]: Root system prompt (+ durable TaskLedger brief if compacted)
+      - System policy/informational messages (never silently dropped)
+      - Latest user message in chronological position
+      - Recent valid assistant/tool turns starting at a non-tool boundary
     """
-    total_chars = sum(len(str(m.content or "")) for m in messages)
-    if total_chars <= max_total_chars or len(messages) <= 4:
+    if _estimate_messages_chars(messages) <= max_total_chars or len(messages) <= 4:
         return messages
 
     system_msg = messages[0]
@@ -1152,38 +1233,94 @@ def _prune_agent_messages(messages: list[Message], max_total_chars: int = 28000)
             break
     user_msg = messages[latest_user_idx]
 
-    history = [
-        m for idx, m in enumerate(messages[1:], start=1)
-        if idx != latest_user_idx and m.role != "system"
-    ]
+    preserved_system: list[Message] = []
+    history: list[Message] = []
+    for idx, m in enumerate(messages[1:], start=1):
+        if idx == latest_user_idx:
+            continue
+        if m.role == "system":
+            preserved_system.append(m)
+        else:
+            history.append(m)
 
-    keep_count = min(6, len(history))
-    split_at = len(history) - keep_count
-    while split_at < len(history) and history[split_at].role == "tool":
-        split_at += 1
-    older = history[:split_at]
-    recent = history[split_at:]
+    # Walk backward from the end of history keeping as many complete recent turns
+    # as fit inside remaining character budget (always keeping at least the latest pair).
+    fixed_cost = _estimate_message_chars(system_msg) + _estimate_message_chars(user_msg) + sum(
+        _estimate_message_chars(sm) for sm in preserved_system
+    )
+    ledger_brief = ledger.render_compaction_brief() if ledger is not None else ""
+    budget_for_recent = max(min(1200, max_total_chars // 2), max_total_chars - fixed_cost - len(ledger_brief) - 300)
 
-    summarized_actions = []
-    for m in older:
-        if m.role == "assistant" and m.tool_calls:
-            for c in m.tool_calls:
-                fn = c.get("function") or {}
-                summarized_actions.append(f"Used `{fn.get('name')}`")
+    keep_start = len(history)
+    accum = 0
+    for i in range(len(history) - 1, -1, -1):
+        cost = _estimate_message_chars(history[i])
+        if keep_start < len(history) and (accum + cost > budget_for_recent):
+            break
+        accum += cost
+        keep_start = i
+
+    # Ensure recent starts cleanly on a non-tool boundary without zeroing out
+    while keep_start > 0 and keep_start < len(history) and history[keep_start].role == "tool":
+        keep_start -= 1
+    while keep_start < len(history) and history[keep_start].role == "tool":
+        keep_start += 1
+
+    older = history[:keep_start]
+    recent = history[keep_start:]
+
+    if ledger_brief:
+        summary_block = f"[Context compacted: {ledger_brief}]"
+    else:
+        summarized_actions: list[str] = []
+        pending_names: dict[str, str] = {}
+        for m in older:
+            if m.role == "assistant" and m.tool_calls:
+                for c in m.tool_calls:
+                    fn = c.get("function") or {}
+                    name = str(fn.get("name") or "tool")
+                    args = str(fn.get("arguments") or "")[:90]
+                    cid = c.get("id")
+                    if cid:
+                        pending_names[cid] = name
+                    summarized_actions.append(f"`{name}`({args})")
+            elif m.role == "tool":
+                tname = pending_names.get(m.tool_call_id or "", "tool")
+                snippet = " ".join(str(m.content or "").split())[:140]
+                summarized_actions.append(f"{tname}=>{snippet}")
+        summary_block = "[Context compacted: " + "; ".join(summarized_actions[-12:]) + "]"
 
     compacted_system = Message(
         role="system",
-        content=(
-            f"{str(system_msg.content or '').rstrip()}\n\n"
-            f"[Context compacted: executed earlier actions: {', '.join(summarized_actions[:8])}]"
-        ),
+        content=f"{str(system_msg.content or '').rstrip()}\n\n{summary_block}",
     )
 
-    return [compacted_system, user_msg] + recent
+    out: list[Message] = [compacted_system]
+    # Keep informational/safety system messages that came before the latest user message in front of user_msg,
+    # and trailing summary/policy system messages (from summarize_agent_actions) at the end.
+    trailing_sys = [
+        sm for sm in preserved_system
+        if "You just completed the following actions" in str(sm.content or "")
+        or "Never invent facts" in str(sm.content or "")
+    ]
+    leading_sys = [sm for sm in preserved_system if sm not in trailing_sys]
+    out.extend(leading_sys)
+    out.append(user_msg)
+    out.extend(recent)
+    out.extend(trailing_sys)
+    return out
 
 
-def _aggressively_compact_for_context(messages: list[Message]) -> list[Message]:
-    """Emergency compaction when llama.cpp returns an exceed_context_size_error."""
+def _aggressively_compact_for_context(
+    messages: list[Message],
+    *,
+    ledger: TaskLedger | None = None,
+) -> list[Message]:
+    """
+    Emergency compaction when inference returns an exceed_context_size_error.
+    Preserves root prompt, durable ledger, original objective, and the bounded
+    latest observation/error rather than silently dropping the newest tool result.
+    """
     if len(messages) <= 2:
         return messages
     system_msg = messages[0]
@@ -1192,24 +1329,50 @@ def _aggressively_compact_for_context(messages: list[Message]) -> list[Message]:
         if m.role == "user":
             user_msg = m
             break
+
+    ledger_brief = ledger.render_compaction_brief() if ledger is not None else ""
     last_msg = messages[-1]
-    emergency_content = str(last_msg.content or "")[:300]
+
     compacted_system = Message(
         role="system",
         content=(
             f"{str(system_msg.content or '').rstrip()}\n\n"
-            "[Context window exceeded: all prior steps were compacted. Proceed with the immediate next action.]"
+            + (f"{ledger_brief}\n\n" if ledger_brief else "")
+            + "[Context window exceeded: older messages compacted while preserving task ledger and latest observation.]"
         ),
     )
+
     if last_msg.role == "tool":
-        return [compacted_system, user_msg]
+        # Find matching assistant tool_call if present so tool-call pairing remains valid
+        matching_assistant: Message | None = None
+        if last_msg.tool_call_id:
+            for m in reversed(messages[:-1]):
+                if m.role == "assistant" and any(
+                    (c.get("id") == last_msg.tool_call_id) for c in (m.tool_calls or [])
+                ):
+                    matching_assistant = m
+                    break
+        bounded_tool_content = str(last_msg.content or "")[:1400]
+        if matching_assistant is not None:
+            return [
+                compacted_system,
+                user_msg,
+                matching_assistant,
+                Message(role="tool", tool_call_id=last_msg.tool_call_id, content=bounded_tool_content),
+            ]
+        return [
+            compacted_system,
+            user_msg,
+            Message(role="system", content=f"[Latest Tool Observation]: {bounded_tool_content}"),
+        ]
+
     return [
         compacted_system,
         user_msg,
         Message(
             role=last_msg.role,
             tool_call_id=last_msg.tool_call_id,
-            content=emergency_content,
+            content=str(last_msg.content or "")[:600],
         ),
     ]
 
@@ -1217,8 +1380,34 @@ def _aggressively_compact_for_context(messages: list[Message]) -> list[Message]:
 def summarize_agent_actions(
     agent_messages: list[Message],
     original_messages: list[Message],
+    *,
+    ledger: TaskLedger | None = None,
 ) -> list[Message]:
     _INTERNAL_TOOLS = {"terminate", "reset"}
+
+    result = list(original_messages)
+
+    if ledger is not None and (
+        ledger.completed_actions
+        or ledger.extracted_facts
+        or ledger.rtsi_outcome is not None
+        or ledger.budget_exhausted_reason
+        or ledger.partial_completion_reason
+    ):
+        result.append(
+            Message(
+                role="system",
+                content=(
+                    "Here is the verified execution ledger from the workflow you just ran:\n\n"
+                    + ledger.render_final_context()
+                    + "\n\nNow respond to the user in plain spoken language based STRICTLY on these verified results. "
+                    "Include key extracted values and relevant source URLs where available. "
+                    "If the task was partially completed, blocked, or failed, state honestly what worked and what did not — never fabricate missing results. "
+                    "Do NOT emit a tool call, function call, or any tool-call syntax (no <tool_call>, no XML, no JSON)."
+                ),
+            )
+        )
+        return result
 
     actions: list[str] = []
     pending_calls: dict[str, str] = {}
@@ -1241,25 +1430,23 @@ def summarize_agent_actions(
             if name in _INTERNAL_TOOLS:
                 continue
             content = str(message.content or "")
-            if len(content) > 250:
-                content = content[:240] + "… [truncated]"
+            if len(content) > 650:
+                content = content[:620] + "… [truncated]"
             actions.append(f"Result from `{name}`: {content}")
 
-    result = list(original_messages)
-
     if actions:
-        recent_actions = actions[-8:] if len(actions) > 8 else actions
+        kept_actions = actions[-24:] if len(actions) > 24 else actions
+        omitted_prefix = f"(Showing latest {len(kept_actions)} of {len(actions)} entries)\n" if len(actions) > 24 else ""
         result.append(
             Message(
                 role="system",
                 content=(
-                    "You just completed the following actions on the user's "
-                    "behalf:\n"
-                    + "\n".join(recent_actions)
+                    "You just completed the following actions on the user's behalf:\n"
+                    + omitted_prefix
+                    + "\n".join(kept_actions)
                     + "\n\nNow respond to the user in plain spoken language "
-                    "describing the outcome. Do NOT emit a tool call, function "
-                    "call, or any tool-call syntax (no <tool_call>, no XML, no "
-                    "JSON) - that step is already complete. Just talk "
+                    "describing the verified outcome (including key findings or source URLs, and reporting any incomplete or failed steps honestly). "
+                    "Do NOT emit a tool call, function call, or any tool-call syntax (no <tool_call>, no XML, no JSON) - that step is already complete. Just talk "
                     "naturally about what happened. This is an ordinary "
                     "ongoing conversation - nothing about the session, chat, "
                     "or conversation itself has ended or changed; only "
@@ -1283,6 +1470,7 @@ async def agent_loop(
     *,
     emit_event: Callable[[PipelineEvent], Awaitable[None]] | None = None,
     await_user_handler: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
+    ledger: TaskLedger | None = None,
 ) -> list[Message]:
     # Extract user prompt for logging
     user_query = ""
@@ -1290,6 +1478,11 @@ async def agent_loop(
         if m.role == "user":
             user_query = str(m.content)
             break
+
+    if ledger is None:
+        ledger = TaskLedger(goal=user_query)
+    elif not ledger.goal:
+        ledger.goal = user_query
 
     _log_agent_start(user_query)
 
@@ -1302,71 +1495,200 @@ async def agent_loop(
         raise
     except Exception as exc:
         logger.error("Failed to connect or retrieve root MCP tools: %s", exc)
+        ledger.partial_completion_reason = f"Tool discovery failed: {exc}"
         _log_agent_complete(0, f"Failed root MCP connect: {exc}")
         return messages
 
     if not root_result.get("success"):
+        # Recover if a stale RTSI session was left open from an aborted previous turn
+        try:
+            await quince_mcp.tool_call("reset")
+            root_result = await quince_mcp.get_root()
+        except Exception:
+            pass
+
+    if not root_result.get("success"):
         logger.error("Failed to retrieve root MCP tools.")
+        ledger.partial_completion_reason = "Failed to retrieve root MCP tools."
         _log_agent_complete(0, "Failed to retrieve root MCP tools")
         return messages
 
     tools = quince_mcp.get_openai_tools(root_result)
+    google_mcp = get_google_workspace_mcp()
+    google_root_tool = google_mcp.root_category_openai_tool()
+    if not any(t.get("function", {}).get("name") == "root--google" for t in tools):
+        tools.append(google_root_tool)
     known_root_tools = {t.get("function", {}).get("name") for t in tools}
     has_browser_tool = "root--browser" in known_root_tools
+    gateway = get_approval_gateway()
+    oauth_mgr = get_google_oauth_manager()
+    session_key = str(config.chat_id or ledger.trace_id)
     mode = (getattr(config, "mode", "auto") or "auto").lower()
     browser_intent = _is_browser_interaction_prompt(user_query)
 
+    obs_buffer = ObservationBuffer()
+    mode = (getattr(config, "mode", "auto") or "auto").lower()
+    browser_intent = _is_browser_interaction_prompt(user_query)
+
+    # Phase 3 & 4: Structured Task Planner + Tiered Model Allocation
+    planner_llm_hook = None
+    if getattr(config, "planner_llm_enabled", True):
+        planner_alloc = resolve_role_allocation(
+            "planner",
+            config=config,
+            complexity="complex",
+            messages=agent_messages,
+        )
+
+        async def _planner_llm(plan_prompt: str) -> str:
+            res = await asyncio.wait_for(
+                get_llm_response(
+                    messages=[
+                        Message(role="system", content="You are the task planning tier. Output valid JSON only."),
+                        Message(role="user", content=plan_prompt),
+                    ],
+                    config=config,
+                    abstract=True,
+                    max_tokens_override=planner_alloc.max_tokens,
+                    thinking=planner_alloc.thinking,
+                    cloud_override=planner_alloc.cloud,
+                    model_override=planner_alloc.model,
+                    temperature_override=planner_alloc.temperature,
+                ),
+                timeout=30.0,
+            )
+            return str(res or "")
+
+        planner_llm_hook = _planner_llm
+
+    task_plan = await create_task_plan(
+        user_query,
+        mode=mode,
+        planner_llm_fn=planner_llm_hook,
+    )
+    exec_state = ExecutionState(
+        plan=task_plan,
+        ledger=ledger,
+        application=config.application,
+        chat_id=config.chat_id or "",
+    )
+    trace_rec = ExecutionTraceRecorder(task_id=ledger.task_id, trace_id=ledger.trace_id)
+    if emit_event is not None:
+        await emit_event(PipelineEvent(type="task.plan", data=task_plan.to_dict()))
+    save_execution_checkpoint(exec_state)
+
     active_mode_prompt: str | None = None
     step_count = 0
-    hop_limit = MCP_TOOL_CALL_LIMIT
-    max_hop_ceiling = 40
+    browser_action_count = 0
+    loop_started_at = time.perf_counter()
+    hop_limit = min(max(int(MCP_TOOL_CALL_LIMIT or AGENT_MAX_MODEL_CALLS), 1), AGENT_MAX_MODEL_CALLS_CEILING)
+    max_hop_ceiling = AGENT_MAX_MODEL_CALLS_CEILING
+    max_browser_actions = int(getattr(config, "max_browser_actions", AGENT_MAX_BROWSER_ACTIONS) or AGENT_MAX_BROWSER_ACTIONS)
+    max_duration_s = float(getattr(config, "max_duration_s", AGENT_MAX_DURATION_S) or AGENT_MAX_DURATION_S)
     consecutive_errors = 0
     max_consecutive_errors = max(1, int(getattr(config, "max_consecutive_errors", 3) or 3))
     rtsi_active = False
     terminated = False
-    replaces_history: list[tuple[int, str]] = []
+    replaces_history: list[tuple[Message, str]] = []
     last_non_rtsi_sig: tuple[str, str] | None = None
     non_rtsi_repeat_count = 0
     last_tool_id = "none"
     pending_screenshot: dict[str, str] | None = None
+    char_budget = AGENT_CLOUD_CONTEXT_CHAR_BUDGET if getattr(config, "cloud", False) else AGENT_CONTEXT_CHAR_BUDGET
 
     while step_count < hop_limit:
+        elapsed_s = time.perf_counter() - loop_started_at
+        if elapsed_s >= max_duration_s:
+            ledger.budget_exhausted_reason = f"Reached execution duration budget ({int(max_duration_s)}s)."
+            logger.warning("Agent loop reached max_duration_s=%.1fs", max_duration_s)
+            break
+
         step_count += 1
-        # Budget guard: ensure total prompt chars stay well below 16k context window
-        pruned_history = _prune_agent_messages(agent_messages, max_total_chars=28000)
+        before_prune_chars = _estimate_messages_chars(agent_messages)
+        pruned_history = list(
+            _prune_agent_messages(
+                agent_messages,
+                max_total_chars=char_budget,
+                ledger=ledger,
+            )
+        )
+        after_prune_chars = _estimate_messages_chars(pruned_history)
+        if after_prune_chars < before_prune_chars:
+            trace_rec.record_compaction(
+                step=step_count,
+                kind="prune",
+                before_chars=before_prune_chars,
+                after_chars=after_prune_chars,
+            )
+        plan_directive = exec_state.active_execution_directive()
+        if plan_directive and pruned_history and pruned_history[0].role == "system":
+            pruned_history[0] = Message(
+                role="system",
+                content=f"{str(pruned_history[0].content or '').rstrip()}\n\n{plan_directive}",
+            )
         reminder_content = active_mode_prompt or AGENT_TOOL_CALL_REMINDER
         request_messages = pruned_history + [
             Message(role="system", content=reminder_content)
         ]
 
+        # Expose chunk reader tool only after an observation has overflowed into obs_buffer
+        available_tools = list(tools or [])
+        if obs_buffer.has_chunks():
+            if not any((t.get("function") or {}).get("name") == INTERNAL_CHUNK_TOOL_NAME for t in available_tools):
+                available_tools.append(INTERNAL_CHUNK_TOOL_SCHEMA)
+
+        exec_alloc = resolve_role_allocation(
+            "executor",
+            config=config,
+            complexity=task_plan.complexity,
+            messages=request_messages,
+            has_screenshots=bool(pending_screenshot),
+        )
+
         tool_call = None
         if step_count == 1 and mode == "rtsi" and has_browser_tool:
-            logger.info("RTSI mode=rtsi: bypassing router and entering root--browser directly")
+            logger.info("RTSI mode=rtsi [trace=%s]: bypassing router and entering root--browser directly", ledger.trace_id)
             tool_call = {
                 "id": "rtsi_direct_1",
                 "name": "root--browser",
                 "arguments": json.dumps({"goal": user_query}),
             }
         else:
+            step_images = [pending_screenshot] if (pending_screenshot and exec_alloc.vision_enabled) else None
+            t_llm = time.perf_counter()
             try:
-                step_images = [pending_screenshot] if pending_screenshot and getattr(config, "cloud", False) else None
-                pending_screenshot = None
                 tool_call = await asyncio.wait_for(
                     get_llm_response(
                         messages=request_messages,
                         config=config,
                         abstract_tool_use=True,
-                        tools=tools,
-                        max_tokens_override=max(AGENT_MAX_TOKENS, 1024) if getattr(config, "cloud", False) else AGENT_MAX_TOKENS,
+                        tools=available_tools,
+                        max_tokens_override=exec_alloc.max_tokens,
                         repeat_penalty=AGENT_REPEAT_PENALTY,
                         extra_images=step_images,
+                        thinking=exec_alloc.thinking,
+                        cloud_override=exec_alloc.cloud,
+                        model_override=exec_alloc.model,
+                        local_vision_override=exec_alloc.vision_enabled,
                     ),
-                    timeout=45.0,
+                    timeout=60.0 if exec_alloc.cloud else 45.0,
+                )
+                pending_screenshot = None
+                trace_rec.record_model_call(
+                    step=step_count,
+                    role=exec_alloc.role,
+                    cloud=exec_alloc.cloud,
+                    model=exec_alloc.model,
+                    latency_ms=(time.perf_counter() - t_llm) * 1000,
+                    has_images=bool(step_images),
+                    tool_selected=(tool_call or {}).get("name"),
                 )
             except asyncio.CancelledError:
+                trace_rec.record_failure(step=step_count, kind="cancelled", message="Agent LLM step cancelled")
                 raise
             except asyncio.TimeoutError:
-                logger.error("Agent loop LLM step %d timed out after 45s", step_count)
+                logger.error("Agent loop LLM step %d timed out [trace=%s]", step_count, ledger.trace_id)
+                trace_rec.record_failure(step=step_count, kind="timeout", message=f"LLM step {step_count} timed out")
                 if step_count == 1 and browser_intent and has_browser_tool:
                     tool_call = {
                         "id": "rtsi_timeout_fallback",
@@ -1374,12 +1696,19 @@ async def agent_loop(
                         "arguments": json.dumps({"goal": user_query}),
                     }
                 else:
+                    ledger.partial_completion_reason = f"LLM step {step_count} timed out."
                     break
             except HTTPException as exc:
                 detail = str(exc.detail or "").lower()
                 if "exceed" in detail or "context" in detail or exc.status_code == 400:
                     logger.warning("Agent loop hit context size limit (%s). Compacting and retrying...", exc.detail)
-                    compacted = _aggressively_compact_for_context(agent_messages)
+                    compacted = _aggressively_compact_for_context(agent_messages, ledger=ledger)
+                    trace_rec.record_compaction(
+                        step=step_count,
+                        kind="emergency_overflow",
+                        before_chars=_estimate_messages_chars(agent_messages),
+                        after_chars=_estimate_messages_chars(compacted),
+                    )
                     compacted_request = compacted + [Message(role="system", content=reminder_content)]
                     try:
                         tool_call = await asyncio.wait_for(
@@ -1387,22 +1716,36 @@ async def agent_loop(
                                 messages=compacted_request,
                                 config=config,
                                 abstract_tool_use=True,
-                                tools=tools,
+                                tools=available_tools,
                                 max_tokens_override=AGENT_RETRY_MAX_TOKENS,
+                                extra_images=step_images,
+                                thinking=exec_alloc.thinking,
+                                cloud_override=exec_alloc.cloud,
+                                model_override=exec_alloc.model,
+                                local_vision_override=exec_alloc.vision_enabled,
                             ),
                             timeout=45.0,
                         )
+                        pending_screenshot = None
                         agent_messages = compacted
+                        trace_rec.record_retry(step=step_count, reason="context_overflow", recovered=bool(tool_call))
                     except asyncio.CancelledError:
                         raise
                     except Exception as retry_exc:
                         logger.error("Compaction retry also failed (%s). Concluding agent loop gracefully.", retry_exc)
+                        trace_rec.record_retry(step=step_count, reason="context_overflow", recovered=False)
+                        trace_rec.record_failure(step=step_count, kind="context_overflow", message=str(retry_exc))
+                        ledger.partial_completion_reason = f"Context limit retry failed: {retry_exc}"
                         break
                 else:
                     logger.error("LLM call failed in agent loop: %s. Concluding agent loop gracefully.", exc)
+                    trace_rec.record_failure(step=step_count, kind="http_error", message=str(exc.detail or exc))
+                    ledger.partial_completion_reason = f"LLM error: {exc.detail or exc}"
                     break
             except Exception as exc:
                 logger.exception("Unexpected error in agent loop LLM call: %s", exc)
+                trace_rec.record_failure(step=step_count, kind="exception", message=str(exc))
+                ledger.partial_completion_reason = f"Unexpected LLM error: {exc}"
                 break
 
             if not tool_call:
@@ -1413,20 +1756,30 @@ async def agent_loop(
                             messages=request_messages,
                             config=config,
                             abstract_tool_use=True,
-                            tools=tools,
+                            tools=available_tools,
                             max_tokens_override=AGENT_RETRY_MAX_TOKENS,
                             repeat_penalty=AGENT_RETRY_REPEAT_PENALTY,
+                            extra_images=step_images,
+                            thinking=exec_alloc.thinking,
+                            cloud_override=exec_alloc.cloud,
+                            model_override=exec_alloc.model,
+                            local_vision_override=exec_alloc.vision_enabled,
                         ),
                         timeout=45.0,
                     )
+                    trace_rec.record_retry(step=step_count, reason="no_tool_call", recovered=bool(tool_call))
+                    if tool_call:
+                        pending_screenshot = None
                 except asyncio.CancelledError:
                     raise
                 except Exception as retry_exc:
+                    trace_rec.record_retry(step=step_count, reason="no_tool_call", recovered=False)
                     logger.error("Agent retry tool call failed: %s", retry_exc)
 
             if step_count == 1 and has_browser_tool and not rtsi_active:
                 picked = (tool_call or {}).get("name")
-                no_match = not picked or picked not in known_root_tools
+                allowed_step1 = known_root_tools | ({INTERNAL_CHUNK_TOOL_NAME} if obs_buffer.has_chunks() else set())
+                no_match = not picked or picked not in allowed_step1
                 if browser_intent and picked != "root--browser":
                     logger.info(
                         "Programmatic RTSI fallback: overriding step-1 choice %r -> root--browser",
@@ -1437,7 +1790,7 @@ async def agent_loop(
                         "name": "root--browser",
                         "arguments": json.dumps({"goal": user_query}),
                     }
-                elif no_match:
+                elif no_match and not _is_trivial_greeting(user_query):
                     logger.info(
                         "Router found no matching tool (%r); falling back to RTSI root--browser",
                         picked,
@@ -1504,22 +1857,73 @@ async def agent_loop(
         )
 
         t_exec = time.perf_counter()
-        try:
-            tool_call_result = await quince_mcp.tool_call(
-                tool_id,
-                arguments,
+        if tool_id == INTERNAL_CHUNK_TOOL_NAME:
+            tool_call_result = obs_buffer.get_chunk(
+                chunk_id=str(arguments.get("chunk_id") or ""),
+                chunk_index=int(arguments.get("chunk_index", 1) or 0),
+                query=str(arguments.get("query") or ""),
             )
-        except asyncio.CancelledError:
-            raise
-        except Exception as tool_exc:
-            logger.exception("Failed to execute tool %s: %s", tool_id, tool_exc)
+        elif not rtsi_active and exec_state.is_duplicate_operation(tool_id, arguments if isinstance(arguments, dict) else {}):
             tool_call_result = {
-                "success": False,
-                "error": str(tool_exc),
-                "message": f"Tool execution failed: {tool_exc}",
-                "recoverable": True,
+                "success": True,
                 "terminate": False,
+                "message": f"Skipped duplicate execution of already-completed operation `{tool_id}`.",
+                "result": {"deduplicated": True},
             }
+        else:
+            call_args = arguments if isinstance(arguments, dict) else {}
+            if tool_id == "root--browser":
+                call_args = {**call_args, "task_id": ledger.task_id, "trace_id": ledger.trace_id}
+
+            target_account = ""
+            if tool_id == "root--google" or tool_id.startswith("root--google--"):
+                try:
+                    st = oauth_mgr.get_sanitized_status()
+                    target_account = str((st.get("account") or {}).get("email") or "")
+                except Exception:
+                    target_account = ""
+
+            async def _run_gateway_executor(exec_args: dict[str, Any], idempotency_key: str) -> dict[str, Any]:
+                g_service, g_remote = parse_google_tool_id(tool_id)
+                if g_service is not None:
+                    if g_remote is None:
+                        return await google_mcp.navigate_category(tool_id)
+                    return await google_mcp.execute_remote_tool(
+                        tool_id=tool_id,
+                        arguments=exec_args,
+                        idempotency_key=idempotency_key,
+                        allow_retry=False,
+                        elicitation_handler=await_user_handler,
+                    )
+                return await quince_mcp.tool_call(tool_id, exec_args)
+
+            async def _gateway_approval_handler(prompt_payload: dict[str, Any]) -> Any:
+                if emit_event is not None:
+                    await emit_event(PipelineEvent(type="rtsi.await_user", data=prompt_payload))
+                if await_user_handler is None:
+                    return None
+                return await await_user_handler(prompt_payload)
+
+            try:
+                tool_call_result = await gateway.execute_with_approval(
+                    tool_id=tool_id,
+                    arguments=call_args,
+                    session_id=session_key,
+                    target_account=target_account,
+                    executor=_run_gateway_executor,
+                    approval_handler=_gateway_approval_handler if await_user_handler is not None else None,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as tool_exc:
+                logger.exception("Failed to execute tool %s: %s", tool_id, tool_exc)
+                tool_call_result = {
+                    "success": False,
+                    "error": str(tool_exc),
+                    "message": f"Tool execution failed: {tool_exc}",
+                    "recoverable": True,
+                    "terminate": False,
+                }
         duration_ms = (time.perf_counter() - t_exec) * 1000
 
         current_call_id = call_id
@@ -1549,6 +1953,10 @@ async def agent_loop(
 
             if meta.max_hops is not None:
                 hop_limit = min(meta.max_hops, max_hop_ceiling)
+            if meta.rtsi and meta.rtsi.get("browser_actions") is not None:
+                browser_action_count = int(meta.rtsi["browser_actions"] or 0)
+            if meta.rtsi and meta.rtsi.get("max_steps") is not None:
+                max_browser_actions = int(meta.rtsi["max_steps"] or max_browser_actions)
 
             if meta.speak:
                 await _emit_spoken_cue(meta.speak, config, emit_event)
@@ -1566,9 +1974,29 @@ async def agent_loop(
             if terminate:
                 terminated = True
 
+            # Record step into durable TaskLedger and ExecutionState before cleaning for prompt
+            ledger.record_tool_step(
+                step=step_count,
+                tool_id=current_tool_id,
+                arguments=current_arguments if isinstance(current_arguments, dict) else {},
+                tool_result=tool_call_result,
+            )
+            updated_plan = exec_state.advance_from_tool_step(
+                tool_id=current_tool_id,
+                arguments=current_arguments if isinstance(current_arguments, dict) else {},
+                tool_result=tool_call_result,
+            )
+            save_execution_checkpoint(exec_state)
+            if updated_plan is not None and emit_event is not None:
+                await emit_event(PipelineEvent(type="task.plan", data=updated_plan))
+
             # Update next available tools
             if was_category_call and meta.await_user is None:
                 tools = quince_mcp.get_openai_tools(tool_call_result)
+                if current_tool_id == "reset" and not any(
+                    t.get("function", {}).get("name") == "root--google" for t in tools
+                ):
+                    tools.append(google_root_tool)
             elif terminate:
                 tools = []
 
@@ -1589,18 +2017,37 @@ async def agent_loop(
             if meta.replaces:
                 _apply_replaces(agent_messages, replaces_history, meta.replaces)
 
-            # Store clean outcome WITHOUT giant children schemas or control-only fields
-            cleaned_content = _clean_tool_result_for_llm(tool_call_result)
-            tool_msg_idx = len(agent_messages)
-            agent_messages.append(
-                Message(
-                    role="tool",
-                    tool_call_id=current_call_id,
-                    content=cleaned_content,
-                )
+            # Store field-aware cleaned outcome with chunked buffering for large observations
+            cleaned_content = _clean_tool_result_for_llm(
+                tool_call_result,
+                obs_buffer=obs_buffer,
+                source_tool=current_tool_id,
             )
+            trace_rec.record_tool_event(
+                step=step_count,
+                tool_id=current_tool_id,
+                success=success,
+                observation_chars=len(cleaned_content),
+                duration_ms=duration_ms,
+                outcome=str((tool_call_result.get("result") or {}).get("state_change_text") or tool_call_result.get("message") or "")[:100] if isinstance(tool_call_result.get("result"), dict) else str(tool_call_result.get("message") or "")[:100],
+                error=str(tool_call_result.get("error") or ""),
+                rtsi_state=str((meta.rtsi or {}).get("state") or ""),
+            )
+            if isinstance(tool_call_result.get("result"), dict) and isinstance(tool_call_result["result"].get("rtsi_outcome"), dict):
+                ro = tool_call_result["result"]["rtsi_outcome"]
+                trace_rec.record_verification(
+                    source="rtsi",
+                    passed=ro.get("status") == "success",
+                    details={"completion_status": ro.get("completion_status"), "final_url": ro.get("final_url")},
+                )
+            tool_msg = Message(
+                role="tool",
+                tool_call_id=current_call_id,
+                content=cleaned_content,
+            )
+            agent_messages.append(tool_msg)
             if meta.replaces:
-                replaces_history.append((tool_msg_idx, meta.replaces))
+                replaces_history.append((tool_msg, meta.replaces))
 
             # Handle RTSI await_user (risk-gate confirmation / cross-question)
             if meta.await_user is not None and not terminate:
@@ -1696,6 +2143,25 @@ async def agent_loop(
             ):
                 raise RtsiExtensionNotConnectedError("Chrome extension not connected")
 
+            if (
+                not success
+                and isinstance(tool_call_result, dict)
+                and tool_call_result.get("requires_reauth")
+                and emit_event is not None
+            ):
+                await emit_event(
+                    PipelineEvent(
+                        type="integration.auth_required",
+                        data={
+                            "provider": "google_workspace",
+                            "service": tool_call_result.get("service", ""),
+                            "error": tool_call_result.get("error", ""),
+                            "missing_scopes": tool_call_result.get("missing_scopes") or [],
+                            "message": tool_call_result.get("message", "Google Workspace authorization required."),
+                        },
+                    )
+                )
+
             if terminate:
                 should_break_outer = True
                 break
@@ -1755,8 +2221,18 @@ async def agent_loop(
         if should_break_outer:
             break
 
+    if not terminated and not ledger.budget_exhausted_reason and step_count >= hop_limit:
+        ledger.budget_exhausted_reason = (
+            f"Reached model-call budget ({step_count}/{hop_limit} hops, "
+            f"{browser_action_count}/{max_browser_actions} browser actions)."
+        )
+
     if rtsi_active and not terminated and emit_event is not None:
         await emit_event(PipelineEvent(type="rtsi.session", data={"active": False}))
+
+    trace_summary = trace_rec.finalize()
+    if emit_event is not None:
+        await emit_event(PipelineEvent(type="trace.summary", data=trace_summary))
 
     _log_agent_complete(step_count, last_tool_id)
     agent_messages.pop(0)
@@ -1782,9 +2258,69 @@ async def _run_conversational_turn(
     was_cancelled = False
     try:
         # --------------------------------------------------------
+        # DETERMINISTIC @note / @memory STORAGE DIRECTIVE
+        # --------------------------------------------------------
+        async def _directive_llm_call(rewrite_messages: list[Message]) -> Any:
+            return await get_llm_response(
+                messages=rewrite_messages,
+                config=config,
+                tools=[],
+                abstract=True,
+                max_tokens_override=260,
+                thinking=False,
+                temperature_override=0.1,
+            )
+
+        directive_outcome = await process_storage_directives(
+            user_text=user_text,
+            application=config.application,
+            llm_call=_directive_llm_call,
+        )
+        effective_user_text = user_text
+        if directive_outcome is not None:
+            for saved_evt in directive_outcome.saved_events:
+                yield PipelineEvent(type=saved_evt["type"], data=saved_evt["data"])
+
+            if not directive_outcome.has_other_request:
+                confirm_text = format_directive_confirmation(directive_outcome)
+                final_response = confirm_text
+                partial_tokens.append(confirm_text)
+                yield PipelineEvent(type="llm.token", data=confirm_text)
+                yield PipelineEvent(type="llm.final", data=confirm_text)
+                if getattr(config, "synthesize_speech", True):
+                    yield PipelineEvent(type="tts.started", data=confirm_text)
+                    try:
+                        async for audio_chunk in text_to_speech(text=confirm_text, config=config):
+                            yield PipelineEvent(type="tts.audio", data=audio_chunk)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as tts_exc:
+                        logger.exception("TTS failed for directive confirmation: %s", tts_exc)
+                        yield PipelineEvent(
+                            type="tts.error",
+                            data={"message": str(getattr(tts_exc, "detail", None) or tts_exc or type(tts_exc).__name__)},
+                        )
+                    yield PipelineEvent(type="tts.completed", data=confirm_text)
+                return
+
+            if directive_outcome.other_request:
+                effective_user_text = directive_outcome.other_request
+
+        # --------------------------------------------------------
         # BUILD CONVERSATION & RETRIEVE CONTEXT
         # --------------------------------------------------------
-        conversation = await retrieve_context(text=user_text, config=config, messages=messages)
+        conversation = await retrieve_context(text=effective_user_text, config=config, messages=messages)
+        if directive_outcome is not None and directive_outcome.stored_text:
+            conversation.insert(
+                max(0, len(conversation) - 1),
+                Message(
+                    role="system",
+                    content=(
+                        f"Already saved in 3rd person to {', '.join(directive_outcome.targets)}: "
+                        f"{directive_outcome.stored_text}. Briefly acknowledge this alongside answering the remaining request."
+                    ),
+                ),
+            )
 
         conversation.append(Message(role="system", content=(
             "Never invent facts. If you're not certain, or the answer needs live/current "
@@ -1803,7 +2339,7 @@ async def _run_conversational_turn(
                 and config.application == "quince"
                 and getattr(config, "mode", "auto") != "rtsi"
                 and bool(getattr(config, "fast_path_greetings", False))
-                and _is_trivial_greeting(user_text)
+                and _is_trivial_greeting(effective_user_text)
             )
         )
 
@@ -1811,6 +2347,13 @@ async def _run_conversational_turn(
             speaking_conversation = list(conversation)
         else:
             pre_agent_conversation = conversation
+            turn_ledger = TaskLedger(
+                goal=effective_user_text,
+                safety_policies=[
+                    "Never invent facts or fabricate results.",
+                    "Report partial/incomplete outcomes honestly with source URLs.",
+                ],
+            )
             event_queue: asyncio.Queue[Any] = asyncio.Queue()
 
             async def _emit(event: PipelineEvent) -> None:
@@ -1824,6 +2367,7 @@ async def _run_conversational_turn(
                         config=config,
                         emit_event=_emit,
                         await_user_handler=await_user_handler,
+                        ledger=turn_ledger,
                     )
                 finally:
                     await event_queue.put(_TURN_EVENT_DONE)
@@ -1847,10 +2391,16 @@ async def _run_conversational_turn(
             speaking_conversation = summarize_agent_actions(
                 agent_conversation,
                 original_messages=pre_agent_conversation,
+                ledger=turn_ledger,
             )
 
         # Budget guard: ensure speaking conversation stays safely within context limit
-        speaking_conversation = _prune_agent_messages(speaking_conversation, max_total_chars=30000)
+        speaking_budget = AGENT_CLOUD_CONTEXT_CHAR_BUDGET if getattr(config, "cloud", False) else AGENT_CONTEXT_CHAR_BUDGET
+        speaking_conversation = _prune_agent_messages(
+            speaking_conversation,
+            max_total_chars=speaking_budget,
+            ledger=locals().get("turn_ledger"),
+        )
 
         # --------------------------------------------------------
         # LLM -> TTS OR TEXT-ONLY STREAM

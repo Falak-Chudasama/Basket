@@ -8,7 +8,6 @@ import {
   TerminalSquare,
 } from 'lucide-react'
 import { useTheme } from '../context/ThemeContext'
-import { useSound } from '../context/SoundContext'
 
 export type ActiveTab = 'overview' | 'services' | 'diagnostics'
 
@@ -36,7 +35,6 @@ export const Header: React.FC<HeaderProps> = ({
   isOnline,
 }) => {
   const { theme, toggleTheme } = useTheme()
-  const { playEnter, playScroll } = useSound()
 
   const navItems = [
     { id: 'overview' as ActiveTab, label: 'Overview', icon: LayoutDashboard },
@@ -66,18 +64,15 @@ export const Header: React.FC<HeaderProps> = ({
 
   const handleTabChange = (tab: ActiveTab) => {
     if (tab !== activeTab) {
-      playScroll()
       setActiveTab(tab)
     }
   }
 
   const handleRefreshClick = () => {
-    playEnter()
     onRefresh()
   }
 
   const handleThemeToggle = () => {
-    playEnter()
     toggleTheme()
   }
 

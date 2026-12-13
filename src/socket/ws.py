@@ -32,10 +32,12 @@ class VoiceSession:
     def __init__(self, websocket: WebSocket) -> None:
         self.ws = websocket
         self.started = False
+        self._starting = False
         self.application: str | None = "quince"
         self.session_chat_id: str | None = None
         self.voice_config: VoiceStartRequest | None = None
         self.audio_buffer = bytearray()
+        self._prestart_buffer = bytearray()
         self.last_partial_text = ""
         self.final_transcript = ""
         self.stt_session: LlamaRealtimeSession | None = None
@@ -257,6 +259,7 @@ class VoiceSession:
             fast_path_greetings=(app == "quince"),
             mode=cfg.mode,
             cloud=cfg.cloud,
+            synthesize_speech=cfg.synthesize_speech,
         )
 
     def _build_text_pipeline_config(self, req: TextInputRequest) -> VoicePipelineConfig:
@@ -418,7 +421,7 @@ class VoiceSession:
         cancelled = False
 
         try:
-            await self.send_json({"type": "started", "mode": "text"})
+            await self.send_json({"type": "started", "mode": "text", "data": {"mode": "text"}})
             await self.send_json({"type": "stt.final", "data": req.text})
 
             counters = {"events": 0, "tts_chunks": 0, "tts_bytes": 0}
@@ -455,7 +458,7 @@ class VoiceSession:
     # Control-message handlers
 
     async def handle_start(self, payload: dict[str, Any]) -> None:
-        if self.started:
+        if self.started or self._starting:
             await self.send_error(
                 "already_started",
                 "Voice stream is already started.",
@@ -502,8 +505,10 @@ class VoiceSession:
 
         self.voice_config = request
         self.audio_buffer.clear()
+        self._prestart_buffer.clear()
         self.last_partial_text = ""
         self.final_transcript = ""
+        self._starting = True
 
         try:
             await self._start_stt(request.prompt)
@@ -511,9 +516,26 @@ class VoiceSession:
             logger.exception("Qwen3-ASR START failed")
             await self.send_error("stt_unavailable", str(exc))
             self.voice_config = None
+            self._prestart_buffer.clear()
+            return
+        finally:
+            self._starting = False
+
+        # Cancel might have cleared voice_config while awaiting _start_stt()
+        if self.voice_config is None:
+            self._prestart_buffer.clear()
+            await self._stop_stt(commit=False)
             return
 
         self.started = True
+
+        # Flush any early mic frames that arrived while STT session was connecting
+        if self._prestart_buffer:
+            early = bytes(self._prestart_buffer)
+            self._prestart_buffer.clear()
+            self.audio_buffer.extend(early)
+            if self.stt_session is not None:
+                await self.stt_session.send_audio(early)
 
         logger.info(
             "START accepted: application=%r llm_model=%r stt_model=qwen3-asr-0.6b",
@@ -523,12 +545,16 @@ class VoiceSession:
 
         await self.send_json({
             "type": "started",
-            "stream": request.stream,
-            "sample_rate": request.sample_rate,
+            "mode": "voice_to_voice",
+            "data": {
+                "mode": "voice_to_voice",
+                "stream": request.stream,
+                "sample_rate": request.sample_rate,
+            },
         })
 
     async def handle_stop(self) -> None:
-        if not self.started:
+        if not self.started and not self._starting:
             await self.send_error(
                 "not_started",
                 "Voice stream has not been started.",
@@ -536,6 +562,7 @@ class VoiceSession:
             return
 
         self.started = False
+        self._starting = False
 
         if self.is_awaiting_user():
             if not self.audio_buffer:
@@ -558,7 +585,11 @@ class VoiceSession:
         if not self.audio_buffer:
             logger.warning("STOP received with no audio")
             await self._stop_stt(commit=False)
-            await self.send_json({"type": "final", "text": ""})
+            await self.send_json({"type": "stt.final", "data": ""})
+            await self.send_json({
+                "type": "pipeline.completed",
+                "data": {"mode": "voice_to_voice", "empty_transcript": True},
+            })
             self._reset_turn_state()
             return
 
@@ -580,6 +611,7 @@ class VoiceSession:
 
     async def handle_cancel(self) -> None:
         self.started = False
+        self._starting = False
         session = self.stt_session
 
         if session is not None:
@@ -597,12 +629,13 @@ class VoiceSession:
 
     def _reset_turn_state(self) -> None:
         self.audio_buffer.clear()
+        self._prestart_buffer.clear()
         self.last_partial_text = ""
         self.final_transcript = ""
         self.voice_config = None
 
     async def handle_audio_frame(self, audio: bytes) -> None:
-        if not self.started:
+        if not self.started and not self._starting:
             await self.send_error(
                 "stream_not_started",
                 "Send a start message before audio.",
@@ -617,6 +650,10 @@ class VoiceSession:
                 "invalid_audio",
                 "PCM16 audio must contain an even number of bytes.",
             )
+            return
+
+        if self._starting and not self.started:
+            self._prestart_buffer.extend(audio)
             return
 
         self.audio_buffer.extend(audio)
@@ -673,11 +710,20 @@ class VoiceSession:
         if raw_answer is None:
             raw_answer = payload.get("text")
         answer = str(raw_answer or "").strip()
+        action_id = payload.get("action_id")
+        approval_token = payload.get("approval_token")
 
         if self.is_awaiting_user():
             if answer:
                 await self.send_json({"type": "stt.final", "data": answer})
-            self.resolve_await_user(answer)
+            if action_id or approval_token:
+                self.resolve_await_user({
+                    "decision": answer,
+                    "action_id": str(action_id or ""),
+                    "approval_token": str(approval_token or ""),
+                })
+            else:
+                self.resolve_await_user(answer)
         else:
             await self.send_error(
                 "not_awaiting_user",
@@ -743,6 +789,7 @@ class VoiceSession:
 
     async def cleanup(self) -> None:
         self.started = False
+        self._starting = False
         await self._cancel_active_turn()
         await self._stop_stt(commit=False)
         self._reset_turn_state()

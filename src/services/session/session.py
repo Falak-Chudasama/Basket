@@ -69,6 +69,9 @@ def append_chat_to_memory(
     app_name = application or "quince"
     assert isinstance(app_name, str)
 
+    from src.services.context.tiered_context import scrub_credentials_for_memory
+    safe_content = scrub_credentials_for_memory(content)
+
     chats = _get_db_chats(application=app_name)
     session_id = _get_active_session_id(application=app_name)
     if not session_id:
@@ -77,14 +80,14 @@ def append_chat_to_memory(
 
     message_id = chats.update_chat(
         session_id=session_id,
-        content=content,
+        content=safe_content,
         role=source,
     )
 
     vectordb_memory = _get_vectordb_memory(application=app_name)
     vectordb_memory.add_memory(
         memory_id=message_id,
-        document=content,
+        document=safe_content,
         source=source,
         session_id=session_id,
         memory_type="short_term",
@@ -93,7 +96,7 @@ def append_chat_to_memory(
     bm25_memory = _get_bm25_memory(application=app_name)
     bm25_memory.upsert(
         document_id=message_id,
-        document=content,
+        document=safe_content,
         metadata={
             "application": app_name,
             "session_id": session_id,

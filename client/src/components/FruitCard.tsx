@@ -2,7 +2,6 @@ import React, { useState } from 'react'
 import { Play, Square, RotateCw, ExternalLink, Smartphone } from 'lucide-react'
 import { api } from '../api/client'
 import { useToast } from '../context/ToastContext'
-import { playEnter, playBack } from '../lib/sound'
 import type { FruitData } from '../types/api'
 
 interface FruitCardProps {
@@ -25,15 +24,8 @@ export const FruitCard: React.FC<FruitCardProps> = ({ fruit, onMutated }) => {
 
   const handleAction = async (action: 'start' | 'end' | 'restart') => {
     if (isAndroid) {
-      playEnter()
       info(`${fruit.name} Client`, `${fruit.name} runs as a mobile Android APK on devices or emulators.`)
       return
-    }
-
-    if (action === 'end') {
-      playBack()
-    } else {
-      playEnter()
     }
 
     try {
@@ -139,7 +131,6 @@ export const FruitCard: React.FC<FruitCardProps> = ({ fruit, onMutated }) => {
               href={fruit.frontend_url}
               target="_blank"
               rel="noopener noreferrer"
-              onClick={() => playEnter()}
               className="focus-ring inline-flex items-center gap-1 text-caption font-semibold text-stone-600 dark:text-stone-300 hover:text-stone-900 dark:hover:text-white transition whitespace-nowrap"
             >
               <span>Open App</span>
