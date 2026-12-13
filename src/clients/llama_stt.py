@@ -10,7 +10,7 @@ import wave
 import httpx
 from fastapi import HTTPException, UploadFile
 
-from src.core.configs import DEFAULT_STT_MODEL, STT_HOST, STT_PORT
+from src.core.configs import DEFAULT_STT_MODEL, DEFAULT_STT_PROMPT, STT_HOST, STT_PORT
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +146,18 @@ async def _model_status():
         }
 
 
+def resolve_stt_prompt(prompt: str | None = None, application: str | None = None) -> str:
+    clean = (prompt or "").strip()
+    if not clean:
+        return DEFAULT_STT_PROMPT
+    if (application or "").lower() == "quince" and "quince" not in clean.lower():
+        return (
+            "You are Quince, an intelligent, private, local-first personal AI assistant on Windows "
+            f"powered by Basket. Recognizing 'Quince' when addressed, {clean[0].lower() + clean[1:] if len(clean) > 1 else clean}"
+        )
+    return clean
+
+
 async def _transcribe_bytes(
     client: httpx.AsyncClient,
     audio_bytes: bytes,
@@ -165,12 +177,7 @@ async def _transcribe_bytes(
         "model": DEFAULT_STT_MODEL,
         "language": "en",
         "response_format": "json",
-        "prompt": (
-            prompt
-            or "Transcribe the spoken audio accurately in English. "
-               "Return only the words that were spoken. "
-               "Do not translate, summarize, or invent words."
-        ),
+        "prompt": resolve_stt_prompt(prompt),
     }
 
     try:

@@ -7,6 +7,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
+from starlette.websockets import WebSocketState
 
 from src.clients.quince_mcp import quince_mcp
 from src.core.configs import STT_HOST, STT_PORT, WS_PATH
@@ -14,7 +15,12 @@ from src.jobs.refresh_session_job import clear_session
 from src.schemas.VoiceSchema import VoiceStartRequest, TextInputRequest
 from src.services.chat.chat_pipeline import PipelineEvent, VoicePipelineConfig, voice_to_voice, text_to_voice
 from src.services.session.session import create_session
-from src.clients.llama_stt import LlamaRealtimeSession, STREAM_SAMPLE_RATE, STREAM_SAMPLE_WIDTH
+from src.clients.llama_stt import (
+    LlamaRealtimeSession,
+    STREAM_SAMPLE_RATE,
+    STREAM_SAMPLE_WIDTH,
+    resolve_stt_prompt,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -130,9 +136,11 @@ class VoiceSession:
             payload = {"application": self.application, **payload}
 
         async with self.send_lock:
+            if getattr(self.ws, "client_state", None) == WebSocketState.DISCONNECTED:
+                return
             try:
                 await self.ws.send_json(payload)
-            except (WebSocketDisconnect, RuntimeError):
+            except (WebSocketDisconnect, RuntimeError, ConnectionError, OSError):
                 logger.debug("Skipping send_json on closed WebSocket: type=%r", payload.get("type"))
 
     async def send_error(self, code: str, message: str) -> None:
@@ -152,12 +160,13 @@ class VoiceSession:
 
     async def _start_stt(self, prompt: str | None) -> None:
         cfg = self.require_config()
+        effective_prompt = resolve_stt_prompt(prompt, application=self.application or cfg.application)
         session = LlamaRealtimeSession(
             host=STT_HOST,
             port=STT_PORT,
             sample_rate=cfg.sample_rate,
             language="en",
-            prompt=prompt,
+            prompt=effective_prompt,
         )
 
         await session.connect()
@@ -225,9 +234,11 @@ class VoiceSession:
             counters["tts_chunks"] += 1
             counters["tts_bytes"] += len(audio_bytes)
             async with self.send_lock:
+                if getattr(self.ws, "client_state", None) == WebSocketState.DISCONNECTED:
+                    return
                 try:
                     await self.ws.send_bytes(audio_bytes)
-                except (WebSocketDisconnect, RuntimeError):
+                except (WebSocketDisconnect, RuntimeError, ConnectionError, OSError):
                     logger.debug("Skipping send_bytes on closed WebSocket")
             return
 
@@ -810,17 +821,21 @@ async def stt_stream(websocket: WebSocket) -> None:
     # Defer MongoDB chat document creation until a turn produces a saved response.
     session.session_chat_id = None
 
+    bridge_probe_task: asyncio.Task[None] | None = None
     try:
         await session.send_ready()
         if session.application == "quince":
-            try:
-                bridge_status = await asyncio.wait_for(quince_mcp.get_bridge_status(), timeout=2.5)
-                await session.send_json({
-                    "type": "rtsi.bridge_status",
-                    "data": {"connected": bool(bridge_status.get("connected", False))},
-                })
-            except Exception:
-                pass
+            async def _push_bridge_status() -> None:
+                try:
+                    bridge_status = await asyncio.wait_for(quince_mcp.get_bridge_status(), timeout=2.5)
+                    await session.send_json({
+                        "type": "rtsi.bridge_status",
+                        "data": {"connected": bool(bridge_status.get("connected", False))},
+                    })
+                except Exception:
+                    pass
+
+            bridge_probe_task = asyncio.create_task(_push_bridge_status())
 
         while True:
             message = await websocket.receive()
@@ -868,6 +883,8 @@ async def stt_stream(websocket: WebSocket) -> None:
             pass
 
     finally:
+        if bridge_probe_task is not None and not bridge_probe_task.done():
+            bridge_probe_task.cancel()
         await session.cleanup()
         logger.info(
             "VOICE WS SESSION CLOSED: client=%s application=%r",

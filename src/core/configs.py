@@ -106,6 +106,16 @@ STT_PORT = int(os.getenv("STT_PORT", "10040"))
 # Smaller Model: "Qwen3-ASR-0.6B-Q8_0"
 # Bigger Model: "Qwen3-ASR-1.7B-Q8_0"
 DEFAULT_STT_MODEL = "Qwen3-ASR-0.6B-Q8_0"
+DEFAULT_STT_PROMPT = os.getenv(
+    "DEFAULT_STT_PROMPT",
+    (
+        "You are Quince, an intelligent, private, local-first personal AI assistant on Windows powered by Basket. "
+        "The user speaks to you directly about daily tasks, reminders, notes, desktop applications, Google Workspace, "
+        "web research, and browser automation. Accurately transcribe the user's English speech verbatim, "
+        "recognizing 'Quince' whenever addressed. Return only the exact words spoken without translating, "
+        "summarizing, replying, or inventing words."
+    ),
+)
 
 TTS_HOST = os.getenv("TTS_HOST", "127.0.0.1")
 TTS_PORT = int(os.getenv("TTS_PORT", "10050"))
